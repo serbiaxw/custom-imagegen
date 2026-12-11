@@ -1,18 +1,31 @@
 .cig-settings label { display: block; margin-top: 8px; font-size: 0.9em; opacity: 0.9; }
+.cig-settings label.checkbox_label { display: flex; align-items: center; gap: 6px; margin-top: 6px; cursor: pointer; }
 .cig-settings input.text_pole, .cig-settings textarea.text_pole, .cig-settings select.text_pole { width: 100%; }
-.cig-settings small { display: block; opacity: 0.7; margin-top: 4px; line-height: 1.35; }
+.cig-settings small { display: block; opacity: 0.7; margin-top: 6px; line-height: 1.35; }
 .cig-settings hr { opacity: 0.2; margin: 12px 0; }
 .cig-provider-bar { display: flex; gap: 6px; align-items: center; }
-.cig-provider-bar select { flex: 1; }
+.cig-provider-bar select, .cig-provider-bar input { flex: 1; }
 .cig-provider-bar .menu_button { min-width: 32px; justify-content: center; }
 .cig-row { display: flex; gap: 8px; }
-.cig-row > div { flex: 1; }
+.cig-row > div { flex: 1; min-width: 0; }
+.cig-align-end { align-items: flex-end; }
+.cig-check-wrap { flex: 0 0 auto !important; padding-bottom: 6px; }
+.cig-check-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 2px 10px; margin-top: 6px; }
+.cig-subbox { margin-top: 8px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,0.15)); background: rgba(0,0,0,0.12); }
+.cig-details { margin-top: 8px; }
+.cig-details summary { cursor: pointer; font-size: 0.9em; opacity: 0.85; user-select: none; }
 .cig-buttons { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.cig-status { margin-top: 8px; font-size: 0.85em; white-space: pre-wrap; word-break: break-word; }
-.cig-preview img { max-width: 100%; border-radius: 6px; margin-top: 8px; }
+.cig-hidden { display: none !important; }
+.cig-status { margin-top: 8px; font-size: 0.85em; white-space: pre-wrap; word-break: break-word; line-height: 1.4; }
+.cig-preview { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.cig-preview-item { display: flex; flex-direction: column; gap: 4px; }
+.cig-preview img { max-width: 100%; border-radius: 6px; cursor: zoom-in; border: 1px solid rgba(255,255,255,0.12); }
+.cig-preview-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.cig-preview-actions .menu_button { font-size: 0.85em; padding: 3px 8px; }
 
 #cig_chat_btn { cursor: pointer; padding: 0 6px; font-size: 1.1em; display: flex; align-items: center; }
-#cig_chat_btn:hover { opacity: 0.7; }
+#cig_chat_btn:hover, .cig_mes_btn:hover { opacity: 0.75; }
+.cig_mes_btn { cursor: pointer; opacity: 0.75; }
 
 .cig-floating {
     position: fixed; right: 18px; bottom: 90px; z-index: 3000;

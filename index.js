@@ -4,18 +4,38 @@ import { saveSettingsDebounced, eventSource, event_types } from '../../../../scr
 const MODULE = 'custom_imagegen';
 
 const PROVIDER_DEFAULTS = {
-    name: '中转站', mode: 'auto', baseUrl: '', apiKey: '', model: '',
-    size: '1024x1024', n: 1, responseFormat: '', timeout: 180,
-    extraHeaders: '', bodyTemplate: '', enabled: true,
+    name: '中转站',
+    mode: 'auto',
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    size: '1024x1024',
+    n: 1,
+    responseFormat: '',
+    timeout: 120,
+    extraHeaders: '',
+    bodyTemplate: '',
+    enabled: true,
 };
 
 const GLOBAL_DEFAULTS = {
     promptSource: 'llm_scene',
+    promptEngine: 'st_raw',
+    promptBaseUrl: '',
+    promptApiKey: '',
+    promptModel: '',
+    promptLang: 'en_tags',
     contextDepth: 10,
+    includeCharCard: true,
+    includeUserPersona: true,
     stylePrefix: 'masterpiece, best quality, highly detailed, cinematic lighting',
+    negativePrompt: '',
+    insertMode: 'media',
+    saveLocal: true,
     autoInsert: true,
     autoGenerate: false,
     fallback: true,
+    showMesButton: true,
     activeId: '',
 };
 
@@ -24,32 +44,61 @@ function newProvider(patch = {}) {
 }
 
 function S() {
-    if (!extension_settings[MODULE]) extension_settings[MODULE] = { providers: [newProvider({ name: '中转站 1' })], ...GLOBAL_DEFAULTS };
+    if (!extension_settings[MODULE]) {
+        extension_settings[MODULE] = { providers: [newProvider({ name: '中转站 1' })], ...GLOBAL_DEFAULTS };
+    }
     const s = extension_settings[MODULE];
-    for (const k of Object.keys(GLOBAL_DEFAULTS)) if (s[k] === undefined) s[k] = GLOBAL_DEFAULTS[k];
-    if (!Array.isArray(s.providers) || !s.providers.length) s.providers = [newProvider({ name: '中转站 1' })];
-    s.providers.forEach(p => { for (const k of Object.keys(PROVIDER_DEFAULTS)) if (p[k] === undefined) p[k] = PROVIDER_DEFAULTS[k]; });
+    for (const k of Object.keys(GLOBAL_DEFAULTS)) {
+        if (s[k] === undefined) s[k] = GLOBAL_DEFAULTS[k];
+    }
+    if (!Array.isArray(s.providers) || !s.providers.length) {
+        s.providers = [newProvider({ name: '中转站 1' })];
+    }
+
+    // 迁移旧版误存到 provider 上的全局字段
+    for (const p of s.providers) {
+        if (p.contextDepth !== undefined) {
+            if (s.contextDepth === GLOBAL_DEFAULTS.contextDepth && Number(p.contextDepth) >= 2) {
+                s.contextDepth = Number(p.contextDepth);
+            }
+            delete p.contextDepth;
+        }
+        if (p.stylePrefix !== undefined) {
+            if (s.stylePrefix === GLOBAL_DEFAULTS.stylePrefix && String(p.stylePrefix).trim()) {
+                s.stylePrefix = String(p.stylePrefix);
+            }
+            delete p.stylePrefix;
+        }
+        for (const k of Object.keys(PROVIDER_DEFAULTS)) {
+            if (p[k] === undefined) p[k] = PROVIDER_DEFAULTS[k];
+        }
+    }
     return s;
 }
 
 function activeProvider() {
     const s = S();
     let p = s.providers.find(x => x.id === s.activeId);
-    if (!p) { p = s.providers[0]; s.activeId = p.id; }
+    if (!p) {
+        p = s.providers[0];
+        s.activeId = p.id;
+    }
     return p;
 }
 
-/* ================= 提示条 ================= */
+/* ================= 提示条 & 运行状态 ================= */
 
 let busyToast = null;
+let currentAbort = null;
+let lastAutoGenKey = '';
 
 function cigToast(msg, type = 'info') {
     try {
         if (typeof toastr !== 'undefined' && typeof toastr[type] === 'function') {
-            toastr[type](msg, '自定义生图', { timeOut: 5000, extendedTimeOut: 2000, positionClass: 'toast-bottom-right' });
+            toastr[type](msg, '自定义生图', { timeOut: 4500, extendedTimeOut: 2000, positionClass: 'toast-bottom-right' });
         }
     } catch (e) { /* ignore */ }
-    console.log('[custom-imagegen][' + type + ']', msg);
+    console.log(`[custom-imagegen][${type}]`, msg);
 }
 
 function busyStart(msg) {
@@ -57,12 +106,15 @@ function busyStart(msg) {
     try {
         if (typeof toastr !== 'undefined') {
             busyToast = toastr.info(msg, '自定义生图', {
-                timeOut: 0, extendedTimeOut: 0, closeButton: true,
-                positionClass: 'toast-bottom-right', tapToDismiss: false,
+                timeOut: 0,
+                extendedTimeOut: 0,
+                closeButton: true,
+                positionClass: 'toast-bottom-right',
+                tapToDismiss: false,
             });
         }
     } catch (e) { /* ignore */ }
-    console.log('[custom-imagegen] ' + msg);
+    console.log('[custom-imagegen]', msg);
 }
 
 function busyStop() {
@@ -70,21 +122,47 @@ function busyStop() {
     busyToast = null;
 }
 
-/* ================= URL / 请求 ================= */
-
-function cleanBase(p) {
-    return String(p.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/(images\/generations|chat\/completions|models)$/i, '');
+function setGeneratingUi(active) {
+    const cancelBtn = document.getElementById('cig_cancel');
+    if (cancelBtn) cancelBtn.classList.toggle('cig-hidden', !active);
 }
 
-function joinUrl(p, path) {
-    const b = cleanBase(p);
+function cancelGeneration() {
+    if (currentAbort) {
+        currentAbort.abort();
+        currentAbort = null;
+    }
+    window.__cigGenerating = false;
+    busyStop();
+    setGeneratingUi(false);
+    setStatus('已取消生图');
+    cigToast('已取消生图', 'warning');
+}
+
+/* ================= URL / 请求构建 ================= */
+
+function cleanBase(baseUrl) {
+    return String(baseUrl || '')
+        .trim()
+        .replace(/\/+$/, '')
+        .replace(/\/(images\/generations|chat\/completions|models|generateContent)$/i, '');
+}
+
+function joinOpenAiUrl(baseUrl, path) {
+    const raw = String(baseUrl || '').trim();
+    if (!raw) throw new Error('Base URL 为空');
+    if (raw.endsWith('#')) {
+        return `${cleanBase(raw.slice(0, -1))}/${path}`;
+    }
+    const b = cleanBase(raw);
     if (!b) throw new Error('Base URL 为空');
-    return `${b}/${path}`;
+    return /\/v\d+[a-z]*$/i.test(b) ? `${b}/${path}` : `${b}/v1/${path}`;
 }
 
 function geminiUrl(p) {
-    let b = cleanBase(p).replace(/\/models$/i, '');
-    if (!/v1beta|v1$/i.test(b)) b += '/v1beta';
+    let b = cleanBase(p.baseUrl).replace(/\/models$/i, '');
+    if (!b) throw new Error('Base URL 为空');
+    if (!/\/v\d+[a-z]*$/i.test(b)) b += '/v1beta';
     return `${b}/models/${encodeURIComponent(p.model)}:generateContent`;
 }
 
@@ -96,26 +174,47 @@ function buildHeaders(p, mode) {
     }
     const extra = String(p.extraHeaders || '').trim();
     if (extra) {
-        try { Object.assign(headers, JSON.parse(extra)); }
-        catch (e) { throw new Error('附加请求头不是合法 JSON：' + e.message); }
+        try {
+            Object.assign(headers, JSON.parse(extra));
+        } catch (e) {
+            throw new Error('附加请求头不是合法 JSON：' + e.message);
+        }
     }
     return headers;
 }
 
-function buildBody(p, prompt, mode) {
+function buildBody(p, prompt, mode, negativePrompt = '') {
     const tpl = String(p.bodyTemplate || '').trim();
+    const nVal = Math.max(1, Number(p.n) || 1);
     if (tpl) {
-        const raw = tpl.replace(/\{\{prompt\}\}/g, JSON.stringify(prompt)).replace(/\{\{model\}\}/g, JSON.stringify(p.model || ''));
-        try { return JSON.parse(raw); }
-        catch (e) { throw new Error('请求体模板不是合法 JSON：' + e.message); }
+        const raw = tpl
+            .replace(/\{\{prompt\}\}/g, JSON.stringify(prompt))
+            .replace(/\{\{negative_prompt\}\}/g, JSON.stringify(negativePrompt || ''))
+            .replace(/\{\{model\}\}/g, JSON.stringify(p.model || ''))
+            .replace(/\{\{size\}\}/g, JSON.stringify(p.size || '1024x1024'))
+            .replace(/\{\{n\}\}/g, String(nVal));
+        try {
+            return JSON.parse(raw);
+        } catch (e) {
+            throw new Error('请求体模板不是合法 JSON：' + e.message);
+        }
     }
+
+    const negSuffix = negativePrompt ? `\n\nAvoid / negative elements: ${negativePrompt}` : '';
     if (mode === 'gemini') {
-        return { contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseModalities: ['IMAGE', 'TEXT'] } };
+        return {
+            contents: [{ parts: [{ text: prompt + negSuffix }] }],
+            generationConfig: { responseModalities: ['IMAGE', 'TEXT'] },
+        };
     }
     if (mode === 'chat') {
-        return { model: p.model, messages: [{ role: 'user', content: prompt }], stream: true };
+        return {
+            model: p.model,
+            messages: [{ role: 'user', content: prompt + negSuffix }],
+            stream: true,
+        };
     }
-    const body = { model: p.model, prompt, n: Number(p.n) || 1 };
+    const body = { model: p.model, prompt, n: nVal };
     if (p.size) body.size = p.size;
     if (p.responseFormat) body.response_format = p.responseFormat;
     return body;
@@ -125,15 +224,27 @@ function buildBody(p, prompt, mode) {
 
 function collectFromText(text, out) {
     if (!text) return;
-    for (const m of String(text).matchAll(/!\[[^\]]*\]\((https?:\/\/[^)\s]+|data:image\/[a-z+]+;base64,[A-Za-z0-9+/=]+)\)/gi)) out.push(m[1]);
-    for (const m of String(text).matchAll(/<img[^>]+src=["']([^"']+)["']/gi)) out.push(m[1]);
-    for (const m of String(text).matchAll(/https?:\/\/[^\s"'<>)]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'<>)]*)?/gi)) out.push(m[0]);
-    for (const m of String(text).matchAll(/data:image\/[a-z+]+;base64,[A-Za-z0-9+/=]{100,}/gi)) out.push(m[0]);
+    const str = String(text);
+    for (const m of str.matchAll(/!\[[^\]]*\]\((https?:\/\/[^\s)]+|data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+)\)/gi)) {
+        out.push(m[1].replace(/\s+/g, ''));
+    }
+    for (const m of str.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)) {
+        out.push(m[1]);
+    }
+    for (const m of str.matchAll(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{80,}/gi)) {
+        out.push(m[0].replace(/\s+/g, ''));
+    }
+    for (const m of str.matchAll(/https?:\/\/[^\s"'<>)]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'<>)]*)?/gi)) {
+        out.push(m[0]);
+    }
 }
 
 function normImage(v, out) {
     if (!v) return;
-    if (typeof v === 'string') { out.push(/^(https?:|data:)/.test(v) ? v : `data:image/png;base64,${v}`); return; }
+    if (typeof v === 'string') {
+        out.push(/^(https?:|data:)/.test(v) ? v : `data:image/png;base64,${v}`);
+        return;
+    }
     if (v.b64_json) out.push(`data:image/png;base64,${v.b64_json}`);
     else if (v.base64) out.push(`data:image/png;base64,${v.base64}`);
     else if (v.inlineData?.data) out.push(`data:${v.inlineData.mimeType || 'image/png'};base64,${v.inlineData.data}`);
@@ -148,21 +259,29 @@ function uniqImages(out) {
     return uniq;
 }
 
-function extractImages(data, mode) {
-    const out = [];
-    if (data?.error) throw new Error('接口报错：' + (data.error.message || JSON.stringify(data.error).slice(0, 300)));
-    if (data?.promptFeedback?.blockReason) throw new Error('被拦截：' + data.promptFeedback.blockReason);
-
-    if (mode === 'gemini') {
-        for (const cand of data?.candidates || []) {
-            for (const part of cand?.content?.parts || []) {
-                if (part.inlineData?.data) normImage(part, out);
-                else if (typeof part.text === 'string') collectFromText(part.text, out);
-            }
+function extractGeminiCandidates(candidates, out) {
+    for (const cand of candidates || []) {
+        for (const part of cand?.content?.parts || []) {
+            if (part.inlineData?.data) normImage(part, out);
+            else if (typeof part.text === 'string') collectFromText(part.text, out);
         }
     }
+}
 
-    if (mode === 'chat') {
+function extractImages(data, mode) {
+    const out = [];
+    if (data?.error) {
+        throw new Error('接口报错：' + (data.error.message || JSON.stringify(data.error).slice(0, 300)));
+    }
+    if (data?.promptFeedback?.blockReason) {
+        throw new Error('被安全策略拦截：' + data.promptFeedback.blockReason);
+    }
+
+    if (mode === 'gemini' || Array.isArray(data?.candidates)) {
+        extractGeminiCandidates(data?.candidates, out);
+    }
+
+    if (mode === 'chat' || Array.isArray(data?.choices)) {
         const msg = data?.choices?.[0]?.message;
         if (msg) {
             if (Array.isArray(msg.images)) msg.images.forEach(v => normImage(v, out));
@@ -170,6 +289,7 @@ function extractImages(data, mode) {
             else if (Array.isArray(msg.content)) {
                 for (const part of msg.content) {
                     if (part?.type === 'image_url') normImage(part, out);
+                    else if (part?.inlineData?.data) normImage(part, out);
                     else if (typeof part?.text === 'string') collectFromText(part.text, out);
                 }
             }
@@ -193,82 +313,181 @@ function extractFromSse(text) {
         const payload = line.slice(5).trim();
         if (!payload || payload === '[DONE]') continue;
         let j;
-        try { j = JSON.parse(payload); } catch { continue; }
-        if (j?.error) throw new Error('接口报错：' + (j.error.message || JSON.stringify(j.error).slice(0, 200)));
+        try {
+            j = JSON.parse(payload);
+        } catch {
+            continue;
+        }
+        if (j?.error) {
+            throw new Error('接口报错：' + (j.error.message || JSON.stringify(j.error).slice(0, 200)));
+        }
+        if (Array.isArray(j?.candidates)) extractGeminiCandidates(j.candidates, out);
         const choice = j?.choices?.[0] || {};
         const delta = choice.delta || choice.message || {};
         if (Array.isArray(delta.images)) delta.images.forEach(v => normImage(v, out));
-        if (typeof delta.content === 'string') content += delta.content;
+        if (typeof delta.content === 'string') {
+            content += delta.content;
+        } else if (Array.isArray(delta.content)) {
+            for (const part of delta.content) {
+                if (part?.type === 'image_url') normImage(part, out);
+                else if (part?.inlineData?.data) normImage(part, out);
+                else if (typeof part?.text === 'string') content += part.text;
+            }
+        }
         if (Array.isArray(j?.data)) j.data.forEach(v => normImage(v, out));
         if (typeof j?.url === 'string') normImage(j.url, out);
     }
     collectFromText(content, out);
     const uniq = [...new Set(out.filter(Boolean))];
-    if (!uniq.length) throw new Error('流式响应里没找到图片（content 末尾：' + content.slice(-200) + '）');
+    if (!uniq.length) {
+        throw new Error('流式响应里没找到图片（content 末尾：' + content.slice(-200) + '）');
+    }
     return uniq;
 }
 
 /* ================= 模式猜测 ================= */
 
-function guessMode(model) {
-    const m = String(model || '').toLowerCase();
-    if (/gpt-?4o-image|gpt4o-image|4o-image|gpt-4\.1-image|gpt-4o-all/.test(m)) return 'chat';
-    if (/gemini.*image|nano-?banana|imagen/.test(m)) return m.includes('imagen') ? 'gemini' : 'chat';
+function guessMode(p) {
+    const m = String(p.model || '').toLowerCase();
+    const base = String(p.baseUrl || '').toLowerCase();
+    if (/generativelanguage\.googleapis\.com/.test(base) && /gemini|imagen/.test(m)) return 'gemini';
+    if (/gpt-?4o-image|gpt4o-image|4o-image|gpt-4\.1-image|gpt-4o-all|chatgpt-image/.test(m)) return 'chat';
+    if (/gemini.*image|nano-?banana/.test(m)) return 'chat';
+    if (/imagen/.test(m)) return 'gemini';
     return 'images';
 }
 
 function orderedModes(p) {
     if (p.mode !== 'auto') return [p.mode];
-    const guess = guessMode(p.model);
+    const guess = guessMode(p);
     return [guess, ...['images', 'chat', 'gemini'].filter(m => m !== guess)];
 }
 
 /* ================= 生图请求 ================= */
 
-async function callProvider(p, prompt, mode) {
+async function readResponseWithProgress(res, onProgress) {
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.body?.getReader || (!ct.includes('text/event-stream') && !ct.includes('stream'))) {
+        return await res.text();
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let full = '';
+    let bytes = 0;
+    while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+            bytes += value.byteLength;
+            full += decoder.decode(value, { stream: true });
+            onProgress?.(bytes);
+        }
+    }
+    full += decoder.decode();
+    return full;
+}
+
+async function callProvider(p, prompt, mode, outerSignal) {
+    if (!cleanBase(p.baseUrl)) throw new Error('Base URL 为空');
     if (!p.model && mode !== 'images') throw new Error('未填写模型');
-    const url = mode === 'gemini' ? geminiUrl(p) : joinUrl(p, mode === 'chat' ? 'chat/completions' : 'images/generations');
+
+    const url = mode === 'gemini'
+        ? geminiUrl(p)
+        : joinOpenAiUrl(p.baseUrl, mode === 'chat' ? 'chat/completions' : 'images/generations');
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), (Number(p.timeout) || 180) * 1000);
+    const onOuterAbort = () => controller.abort();
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+
+    const timeoutSec = Math.max(10, Number(p.timeout) || 120);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, timeoutSec * 1000);
+
+    const neg = String(S().negativePrompt || '').trim();
     let res;
     try {
-        res = await fetch(url, { method: 'POST', headers: buildHeaders(p, mode), body: JSON.stringify(buildBody(p, prompt, mode)), signal: controller.signal });
+        res = await fetch(url, {
+            method: 'POST',
+            headers: buildHeaders(p, mode),
+            body: JSON.stringify(buildBody(p, prompt, mode, neg)),
+            signal: controller.signal,
+        });
     } catch (e) {
-        if (e.name === 'AbortError') throw new Error('超时');
+        if (outerSignal?.aborted) {
+            const abortErr = new Error('已取消');
+            abortErr.isUserAbort = true;
+            throw abortErr;
+        }
+        if (timedOut || e.name === 'AbortError') throw new Error(`请求超时（>${timeoutSec}s）`);
         throw new Error('网络/CORS 失败：' + e.message);
-    } finally { clearTimeout(timer); }
+    }
 
-    const text = await res.text();
+    let text;
+    try {
+        text = await readResponseWithProgress(res, (bytes) => {
+            setStatus(`请求 ${p.name}（${mode}）接收中… ${Math.round(bytes / 1024)} KB`);
+        });
+    } catch (e) {
+        if (outerSignal?.aborted) {
+            const abortErr = new Error('已取消');
+            abortErr.isUserAbort = true;
+            throw abortErr;
+        }
+        if (timedOut || e.name === 'AbortError') throw new Error(`流式读取超时（>${timeoutSec}s）`);
+        throw new Error('读取响应失败：' + e.message);
+    } finally {
+        clearTimeout(timer);
+        outerSignal?.removeEventListener('abort', onOuterAbort);
+    }
+
     window.__cigLastRaw = { url, mode, status: res.status, text };
     if (!res.ok) {
-        const err = new Error(`HTTP ${res.status}：${text.slice(0, 200)}`);
+        const err = new Error(`HTTP ${res.status}：${text.slice(0, 220)}`);
         err.status = res.status;
         throw err;
     }
 
     let data = null;
-    try { data = JSON.parse(text); } catch { /* 可能是 SSE */ }
+    try {
+        data = JSON.parse(text);
+    } catch { /* 可能是 SSE */ }
     if (data) return extractImages(data, mode);
     if (mode === 'chat') return extractFromSse(text);
     throw new Error('响应不是 JSON：' + text.slice(0, 200));
 }
 
-async function requestImages(prompt) {
+async function requestImages(prompt, outerSignal) {
     const s = S();
     const active = activeProvider();
-    const queue = [active, ...(s.fallback ? s.providers.filter(p => p.id !== active.id && p.enabled !== false) : [])];
-    const errors = [];
+    const candidates = [
+        active,
+        ...(s.fallback ? s.providers.filter(p => p.id !== active.id && p.enabled !== false) : []),
+    ].filter(p => cleanBase(p.baseUrl));
 
-    for (const p of queue) {
+    if (!candidates.length) {
+        throw new Error('请先为当前生图提供商填写 Base URL');
+    }
+
+    const errors = [];
+    for (const p of candidates) {
         for (const mode of orderedModes(p)) {
+            if (outerSignal?.aborted) throw new Error('已取消生图');
             try {
                 setStatus(`请求 ${p.name}（${mode}）…`);
-                return { urls: await callProvider(p, prompt, mode), provider: p, mode };
+                return { urls: await callProvider(p, prompt, mode, outerSignal), provider: p, mode };
             } catch (e) {
+                if (e.isUserAbort || outerSignal?.aborted) throw new Error('已取消生图');
                 console.warn(`[custom-imagegen] ${p.name}/${mode}`, e);
                 errors.push(`[${p.name}/${mode}] ${e.message}`);
-                const retryable = !e.status || [400, 401, 403, 404, 405, 415, 422, 500, 501, 502, 503].includes(e.status);
-                if (!retryable) return Promise.reject(new Error(errors.join('\n')));
+
+                // 401/403/429 属于账号权限或限流错误，换同站其它接口无意义，直接切下一个提供商
+                if ([401, 403, 429].includes(e.status)) break;
+
+                const retryableMode = !e.status || [400, 404, 405, 415, 422, 500, 501, 502, 503, 504].includes(e.status);
+                if (!retryableMode) break;
             }
         }
         if (!s.fallback) break;
@@ -278,176 +497,511 @@ async function requestImages(prompt) {
 
 /* ================= 模型列表 ================= */
 
-const IMAGE_MODEL_RE = /(image|dall-?e|flux|stable-?diffusion|kolors|seedream|imagen|banana|qwen|wanx|hunyuan|kling|midjourney|recraft|ideogram|grok|sd[-_]?\d|mj[-_])/i;
+const IMAGE_MODEL_RE = /(image|dall-?e|flux|stable-?diffusion|kolors|seedream|doubao|imagen|banana|qwen|wanx|wan\d|hunyuan|kling|midjourney|recraft|ideogram|cogview|hidream|z-image|grok|sd[-_]?\d|mj[-_])/i;
 const NOT_IMAGE_RE = /(embed|rerank|tts|whisper|audio|moderation)/i;
 
 async function fetchModels(p) {
-    if (!p.baseUrl) throw new Error('先填 Base URL');
-    const b = cleanBase(p);
-    const url = /\/v\d+[a-z]*$/i.test(b) ? `${b}/models` : `${b}/v1/models`;
+    if (!cleanBase(p.baseUrl)) throw new Error('先填 Base URL');
+    const url = joinOpenAiUrl(p.baseUrl, 'models');
     const res = await fetch(url, { headers: buildHeaders(p, 'images') });
     const text = await res.text();
     window.__cigLastRaw = { url, mode: 'models', status: res.status, text };
     if (!res.ok) throw new Error(`拉取模型失败 HTTP ${res.status}：${text.slice(0, 150)}`);
     const data = JSON.parse(text);
-    const ids = (data?.data || data?.models || []).map(m => m.id || m.name || '').filter(Boolean);
-    return ids;
+    return (data?.data || data?.models || []).map(m => m.id || m.name || '').filter(Boolean);
 }
 
-/* ================= 提示词构建 ================= */
+/* ================= 上下文清理 & 角色卡提取 ================= */
 
-function stripTags(t) { return String(t || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
+function cleanMessageForScene(raw) {
+    let t = String(raw || '');
+    // 移除思考过程、状态栏、折叠块、样式脚本及隐藏标签内的全部内容
+    t = t.replace(/<(think|thinking|thought|reasoning|analysis|status|details|style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+    t = t.replace(/<(think|thinking|thought|reasoning)\b[^>]*>[\s\S]*$/gi, ' ');
+    // 移除 Markdown 图片与 base64 数据，避免把几千字图片编码喂给提示词模型
+    t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
+    t = t.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    // 移除其余 HTML 标签
+    t = t.replace(/<[^>]+>/g, ' ');
+    return t.replace(/\s+/g, ' ').trim();
+}
 
-function getLastMessage(isUser) {
+function truncateSmart(text, maxLen) {
+    const s = String(text || '').trim();
+    if (s.length <= maxLen) return s;
+    // 长消息优先保留结尾（最新动作/姿势/神态），同时保留少量开头铺垫
+    const headLen = Math.floor(maxLen * 0.28);
+    const tailLen = Math.floor(maxLen * 0.68);
+    return `${s.slice(0, headLen)} … ${s.slice(-tailLen)}`;
+}
+
+function substituteText(ctx, text) {
+    const str = String(text || '');
+    if (!str) return '';
+    try {
+        if (typeof ctx.substituteParams === 'function') {
+            return ctx.substituteParams(str);
+        }
+    } catch (e) { /* ignore */ }
+    const charName = ctx.name2 || 'Character';
+    const userName = ctx.name1 || 'User';
+    return str.replace(/\{\{char\}\}/gi, charName).replace(/\{\{user\}\}/gi, userName);
+}
+
+function getLastMessage(isUser, targetMesId = null) {
     const chat = getContext().chat || [];
-    for (let i = chat.length - 1; i >= 0; i--) {
+    const end = targetMesId !== null && targetMesId !== undefined
+        ? Math.min(chat.length - 1, Number(targetMesId))
+        : chat.length - 1;
+    for (let i = end; i >= 0; i--) {
         const m = chat[i];
-        if (!m || m.is_system) continue;
-        if (!!m.is_user === !!isUser) return m.mes || '';
+        if (!m || m.is_system || m.extra?.cig_generated) continue;
+        if (!!m.is_user === !!isUser) {
+            const cleaned = cleanMessageForScene(m.mes);
+            if (cleaned) return cleaned;
+        }
     }
     return '';
 }
 
+function extractCharacterAndPersona(ctx, recentSpeakers) {
+    const s = S();
+    const parts = [];
+
+    if (s.includeCharCard) {
+        if (ctx.groupId && Array.isArray(ctx.groups) && Array.isArray(ctx.characters)) {
+            const grp = ctx.groups.find(g => g.id === ctx.groupId);
+            const members = Array.isArray(grp?.members) ? grp.members : [];
+            const matchedChars = ctx.characters.filter(c => members.includes(c.avatar) || recentSpeakers.has(c.name));
+            for (const ch of matchedChars.slice(0, 3)) {
+                const desc = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.description)), 500);
+                if (desc) parts.push(`角色「${ch.name}」外貌/设定：${desc}`);
+            }
+        } else if (ctx.characterId !== undefined && ctx.characterId !== null) {
+            const ch = ctx.characters?.[ctx.characterId];
+            if (ch) {
+                const charBits = [];
+                const desc = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.description)), 900);
+                const personality = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.personality)), 260);
+                const scenario = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.scenario)), 360);
+                if (desc) charBits.push(`外貌与设定：${desc}`);
+                if (personality) charBits.push(`气质性格：${personality}`);
+                if (scenario) charBits.push(`当前故事背景：${scenario}`);
+                if (charBits.length) {
+                    parts.push(`角色「${ch.name || ctx.name2 || 'Character'}」资料：\n${charBits.join('\n')}`);
+                }
+            }
+        }
+    }
+
+    if (s.includeUserPersona) {
+        const personaRaw = ctx.powerUserSettings?.persona_description
+            || document.querySelector('#persona_description')?.value
+            || '';
+        const persona = truncateSmart(cleanMessageForScene(substituteText(ctx, personaRaw)), 400);
+        if (persona) {
+            parts.push(`玩家「${ctx.name1 || 'User'}」外貌/人设：${persona}`);
+        }
+    }
+
+    return parts.join('\n\n');
+}
+
+/* ================= 提示词生成 ================= */
+
 function cleanPromptText(t) {
     let s = String(t || '').trim();
-    s = s.replace(/^```[\s\S]*?\n/, '').replace(/```$/g, '');
-    s = s.replace(/^\s*(image\s*)?prompt\s*[:：]\s*/i, '');
+    // 清除完整或未闭合的思维链标签
+    s = s.replace(/<(think|thinking|thought|reasoning)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+    s = s.replace(/<(think|thinking|thought|reasoning)\b[^>]*>[\s\S]*$/gi, '');
+    s = s.trim();
+
+    // 清除代码块包裹和常见前缀
+    s = s.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/```\s*$/g, '');
+    s = s.replace(/^\s*(image\s*prompt|prompt|画面描述|绘图提示词)\s*[:：]\s*/i, '');
     s = s.replace(/^["'“”]+|["'“”]+$/g, '');
     s = s.replace(/\s+/g, ' ').trim();
-    return s.slice(0, 900);
+    return s.slice(0, 1100);
 }
 
 function withStyle(prompt) {
     const style = String(S().stylePrefix || '').trim();
     if (!style) return prompt;
     if (!prompt) return style;
-    // 避免重复叠加
     if (prompt.toLowerCase().startsWith(style.toLowerCase())) return prompt;
     return `${style}, ${prompt}`;
 }
 
-async function callQuietPrompt(instruction) {
-    const ctx = getContext();
-    const fn = ctx.generateQuietPrompt;
-    if (typeof fn !== 'function') throw new Error('当前 ST 版本不支持 generateQuietPrompt');
-
-    try {
-        const r = await fn.call(ctx, { quietPrompt: instruction, quietToLoud: false, skipWIAN: true, responseLength: 220 });
-        if (typeof r === 'string' && r.trim()) return r.trim();
-    } catch (e) {
-        console.warn('[custom-imagegen] object 形式 generateQuietPrompt 失败，改用字符串形式', e);
-    }
-
-    const r2 = await fn.call(ctx, instruction, false, true);
-    return String(r2 || '').trim();
-}
-
-async function scenePromptFromChat() {
+function buildScenePromptInputs(targetMesId = null) {
     const s = S();
     const depth = Math.max(2, Number(s.contextDepth) || 10);
     const ctx = getContext();
     const chat = ctx.chat || [];
+    const endIdx = targetMesId !== null && targetMesId !== undefined
+        ? Math.min(chat.length - 1, Number(targetMesId))
+        : chat.length - 1;
 
     const rows = [];
-    for (let i = chat.length - 1; i >= 0 && rows.length < depth; i--) {
+    const speakers = new Set();
+    for (let i = endIdx; i >= 0 && rows.length < depth; i--) {
         const m = chat[i];
-        if (!m || m.is_system) continue;
-        const who = m.is_user ? (ctx.name1 || 'User') : (m.name || ctx.name2 || 'Character');
-        const text = stripTags(m.mes).slice(0, 900);
+        if (!m || m.is_system || m.extra?.cig_generated) continue;
+        const maxLen = rows.length === 0 ? 1400 : 750;
+        const text = truncateSmart(cleanMessageForScene(m.mes), maxLen);
         if (!text) continue;
-        rows.unshift(`${who}: ${text}`);
+        const who = m.is_user ? (ctx.name1 || 'User') : (m.name || ctx.name2 || 'Character');
+        if (!m.is_user) speakers.add(who);
+        const tag = rows.length === 0 ? '[此刻最新回合] ' : '';
+        rows.unshift(`${tag}${who}: ${text}`);
     }
-    if (!rows.length) throw new Error('聊天记录为空，无法生成场景提示词');
+    if (!rows.length) throw new Error('聊天记录为空，无法提取当前画面');
 
-    let charInfo = '';
-    try {
-        const ch = ctx.characters?.[ctx.characterId];
-        if (ch?.description) charInfo = '\n角色设定参考（仅用于外貌/服装，不要照抄文字）：' + stripTags(ch.description).slice(0, 600);
-    } catch (e) { /* ignore */ }
+    const profileBlock = extractCharacterAndPersona(ctx, speakers);
 
-    const instruction = [
-        '你是 AI 绘图提示词工程师。请阅读下面的角色扮演聊天记录，判断【此刻画面】。',
-        '输出一段用于文生图模型的提示词，要求：',
-        '1. 用英文输出，逗号分隔的关键词或短句，不要整段句子；',
-        '2. 覆盖：画面主体与人数、人物外貌与服装、动作与姿势、表情、所处环境、时间与光线、镜头与景别、画风；',
-        '3. 不要包含对话内容、不要解释、不要加引号、不要加 "Prompt:" 前缀；',
-        '4. 长度 60~120 个英文词；',
-        '5. 只输出提示词本身。',
-        charInfo,
-        '',
-        '聊天记录：',
+    let formatRule;
+    if (s.promptLang === 'zh_natural') {
+        formatRule = [
+            '1. 用中文输出一段可直接用于文生图模型的画面描述（80~160字）；',
+            '2. 重点描绘「此刻最新回合」正在发生的画面：人物数量与身份、外貌发型发色与服装、动作姿势、表情神态、环境与道具、时间光线与天气、镜头景别与构图；',
+            '3. 严格依据上方角色外貌设定和对话上下文，不要凭空捏造不相关的场景或角色；',
+            '4. 不要包含任何对话台词、心理活动、思考过程(<think>)、引号或解释说明，只输出画面描述本身。',
+        ].join('\n');
+    } else if (s.promptLang === 'en_natural') {
+        formatRule = [
+            '1. Output ONE concise, vivid English visual description (60~130 words) ready for an image-generation model;',
+            '2. Focus on what is happening right now in [此刻最新回合]: exact subject count & identity, hair/eyes/outfit from the character profile, current pose & interaction, facial expression, setting & background details, lighting/time/atmosphere, camera framing;',
+            '3. Stay strictly faithful to the character profile and conversation — never invent unrelated characters or settings;',
+            '4. Do NOT output dialogue quotes, <think> reasoning, explanations, markdown fences, or "Prompt:" prefix. Output ONLY the visual description.',
+        ].join('\n');
+    } else {
+        formatRule = [
+            '1. Output comma-separated English visual tags / short descriptive phrases (60~120 words), NOT full narrative sentences;',
+            '2. Focus on what is happening right now in [此刻最新回合]: subject count (e.g. 1girl, 1boy), character appearance & clothing from profile, exact pose & action, expression, environment & props, lighting/time/weather, camera angle & framing;',
+            '3. Stay strictly faithful to the character profile and conversation — never invent unrelated characters or settings;',
+            '4. Do NOT include spoken dialogue, <think> reasoning, explanations, quotes, markdown fences, or "Prompt:" prefix. Output ONLY the prompt.',
+        ].join('\n');
+    }
+
+    const systemPrompt = [
+        'You are an expert AI illustration prompt writer for roleplay scenes.',
+        'Your sole task is to convert the character profile and recent roleplay messages into a single accurate visual image prompt depicting the CURRENT scene.',
+        'Never continue the roleplay, never reply in character, and never output reasoning or <think> blocks.',
+    ].join(' ');
+
+    const userPrompt = [
+        '请根据以下角色设定与聊天上下文，为「此刻最新回合」生成用于 AI 绘图的画面提示词。',
+        '输出要求：',
+        formatRule,
+        profileBlock ? `\n【角色与人物参考】\n${profileBlock}` : '',
+        '\n【最近聊天记录（按时间顺序，最后一条为此刻画面）】',
         rows.join('\n'),
-    ].join('\n');
+    ].filter(Boolean).join('\n');
 
-    let out = '';
-    try { out = await callQuietPrompt(instruction); }
-    catch (e) { console.warn('[custom-imagegen] 生成场景提示词失败，使用兜底方案', e); }
-
-    if (!out) {
-        const last = stripTags(getLastMessage(false) || getLastMessage(true)).slice(0, 400);
-        out = last ? `illustration of the following scene: ${last}` : '';
-    }
-    return cleanPromptText(out);
+    return { systemPrompt, userPrompt };
 }
 
-async function resolvePrompt(explicit) {
-    if (explicit && String(explicit).trim()) return withStyle(String(explicit).trim());
+async function callCustomPromptLlm(systemPrompt, userPrompt, outerSignal) {
+    const s = S();
+    const active = activeProvider();
+    const baseUrl = String(s.promptBaseUrl || '').trim() || active.baseUrl;
+    const apiKey = String(s.promptApiKey || '').trim() || active.apiKey;
+    const model = String(s.promptModel || '').trim();
+    if (!cleanBase(baseUrl)) throw new Error('独立提示词模型未填写 Base URL');
+    if (!model) throw new Error('独立提示词模型未填写模型名');
 
+    const url = joinOpenAiUrl(baseUrl, 'chat/completions');
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    outerSignal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), 45000);
+
+    let res;
+    try {
+        res = await fetch(url, {
+            method: 'POST',
+            headers,
+            signal: controller.signal,
+            body: JSON.stringify({
+                model,
+                messages: [
+                    { role: 'system', content: systemPrompt },
+                    { role: 'user', content: userPrompt },
+                ],
+                temperature: 0.4,
+                max_tokens: 450,
+                stream: false,
+            }),
+        });
+    } finally {
+        clearTimeout(timer);
+        outerSignal?.removeEventListener('abort', onAbort);
+    }
+
+    const text = await res.text();
+    if (!res.ok) throw new Error(`提示词模型 HTTP ${res.status}：${text.slice(0, 180)}`);
+    const data = JSON.parse(text);
+    const content = data?.choices?.[0]?.message?.content;
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) return content.map(p => p?.text || '').join(' ');
+    throw new Error('提示词模型返回内容为空');
+}
+
+async function callPromptLlm(systemPrompt, userPrompt, outerSignal) {
+    const ctx = getContext();
+    const engine = S().promptEngine || 'st_raw';
+
+    if (engine === 'custom_llm') {
+        return await callCustomPromptLlm(systemPrompt, userPrompt, outerSignal);
+    }
+
+    if (engine === 'st_raw' && typeof ctx.generateRaw === 'function') {
+        const res = await ctx.generateRaw({
+            systemPrompt,
+            prompt: userPrompt,
+            responseLength: 450,
+        });
+        if (typeof res === 'string' && res.trim()) return res;
+    }
+
+    const quietFn = ctx.generateQuietPrompt;
+    if (typeof quietFn !== 'function') {
+        throw new Error('当前酒馆版本不支持 generateRaw / generateQuietPrompt，可改用「独立快速模型」引擎');
+    }
+    const combined = `${systemPrompt}\n\n${userPrompt}`;
+    const res = await quietFn.call(ctx, {
+        quietPrompt: combined,
+        quietToLoud: false,
+        skipWIAN: true,
+        responseLength: 450,
+    });
+    return String(res || '');
+}
+
+async function scenePromptFromChat(targetMesId = null, outerSignal = null) {
+    const { systemPrompt, userPrompt } = buildScenePromptInputs(targetMesId);
+    const rawOut = await callPromptLlm(systemPrompt, userPrompt, outerSignal);
+    const cleaned = cleanPromptText(rawOut);
+    if (!cleaned) {
+        throw new Error('提示词模型未返回有效画面描述（可能只输出了 <think> 思考过程，建议换用「独立推理 generateRaw」或「独立快速模型」）');
+    }
+    return cleaned;
+}
+
+async function resolvePrompt(explicit, targetMesId = null, outerSignal = null) {
+    if (explicit && String(explicit).trim()) {
+        return withStyle(String(explicit).trim());
+    }
     const s = S();
     if (s.promptSource === 'textarea') {
         const v = (document.querySelector('#send_textarea')?.value || '').trim();
         return withStyle(v);
     }
     if (s.promptSource === 'llm_scene') {
-        return withStyle(await scenePromptFromChat());
+        return withStyle(await scenePromptFromChat(targetMesId, outerSignal));
     }
-    return withStyle(stripTags(getLastMessage(s.promptSource !== 'last_ai')));
+    const rawMsg = getLastMessage(s.promptSource !== 'last_ai', targetMesId);
+    return withStyle(truncateSmart(rawMsg, 700));
 }
 
-/* ================= 插入聊天 ================= */
+function updateDraftBox(prompt) {
+    const draft = document.getElementById('cig_prompt_draft');
+    if (draft) draft.value = prompt || '';
+}
 
-async function insertIntoChat(urls) {
+/* ================= 本地转存 & 插入聊天 ================= */
+
+async function getStHelpers() {
     const ctx = getContext();
+    let scriptMod = null;
+    let utilsMod = null;
+    try { scriptMod = await import('../../../../script.js'); } catch { /* ignore */ }
+    try { utilsMod = await import('../../../utils.js'); } catch { /* ignore */ }
+    return {
+        addOneMessage: ctx.addOneMessage || scriptMod?.addOneMessage,
+        saveChat: ctx.saveChat || scriptMod?.saveChat,
+        scrollChatToBottom: ctx.scrollChatToBottom || scriptMod?.scrollChatToBottom,
+        updateMessageBlock: ctx.updateMessageBlock || scriptMod?.updateMessageBlock,
+        saveBase64AsFile: ctx.saveBase64AsFile || utilsMod?.saveBase64AsFile,
+    };
+}
+
+async function persistImages(urls) {
+    if (!S().saveLocal) return urls;
+    const { saveBase64AsFile } = await getStHelpers();
+    if (typeof saveBase64AsFile !== 'function') return urls;
+
+    const out = [];
+    for (let i = 0; i < urls.length; i++) {
+        const u = urls[i];
+        const m = String(u).match(/^data:image\/([a-z0-9.+-]+);base64,(.+)$/i);
+        if (!m) {
+            out.push(u);
+            continue;
+        }
+        try {
+            const rawExt = m[1].toLowerCase().replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+            const ext = /^[a-z0-9]+$/.test(rawExt) ? rawExt : 'png';
+            const saved = await saveBase64AsFile(m[2], 'custom_imagegen', `cig_${Date.now()}_${i}`, ext);
+            if (typeof saved === 'string' && saved.trim()) {
+                out.push(saved.trim());
+                continue;
+            }
+        } catch (e) {
+            console.warn('[custom-imagegen] 本地转存 base64 失败，回退 data URL', e);
+        }
+        out.push(u);
+    }
+    return out;
+}
+
+function findAttachTargetIndex(chat, targetMesId) {
+    if (targetMesId !== null && targetMesId !== undefined) {
+        const idx = Number(targetMesId);
+        if (chat[idx] && !chat[idx].is_system && !chat[idx].extra?.cig_generated) return idx;
+    }
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (!m || m.is_system || m.extra?.cig_generated) continue;
+        if (!m.is_user) return i;
+    }
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (m && !m.is_system && !m.extra?.cig_generated) return i;
+    }
+    return -1;
+}
+
+async function insertIntoChat(urls, prompt = '', targetMesId = null) {
+    const ctx = getContext();
+    const chat = ctx.chat || [];
+    const { addOneMessage, saveChat, scrollChatToBottom, updateMessageBlock } = await getStHelpers();
+    const mode = S().insertMode || 'media';
+
+    if (mode === 'media' && typeof updateMessageBlock === 'function') {
+        const idx = findAttachTargetIndex(chat, targetMesId);
+        if (idx >= 0) {
+            const target = chat[idx];
+            if (!target.extra) target.extra = {};
+            if (!Array.isArray(target.extra.media)) target.extra.media = [];
+            for (const u of urls) {
+                target.extra.media.push({
+                    url: u,
+                    type: 'image',
+                    title: String(prompt || '').slice(0, 200),
+                });
+            }
+            updateMessageBlock(idx, target);
+            if (typeof saveChat === 'function') await saveChat();
+            if (typeof scrollChatToBottom === 'function' && idx === chat.length - 1) scrollChatToBottom();
+            return;
+        }
+    }
+
+    const asUser = mode === 'user_msg';
     const mes = urls.map(u => `![image](${u})`).join('\n');
-    const msg = { name: ctx.name1 || 'User', is_user: true, is_system: false, send_date: Date.now(), mes, extra: {} };
-    const script = await import('../../../../script.js');
-    (ctx.chat || []).push(msg);
-    if (typeof script.addOneMessage === 'function') script.addOneMessage(msg);
-    if (typeof script.saveChat === 'function') await script.saveChat();
-    if (typeof script.scrollChatToBottom === 'function') script.scrollChatToBottom();
+    const msg = {
+        name: asUser ? (ctx.name1 || 'User') : '插图',
+        is_user: asUser,
+        is_system: false,
+        send_date: Date.now(),
+        mes,
+        extra: { cig_generated: true, cig_prompt: prompt },
+    };
+    chat.push(msg);
+    if (typeof addOneMessage === 'function') addOneMessage(msg);
+    if (typeof saveChat === 'function') await saveChat();
+    if (typeof scrollChatToBottom === 'function') scrollChatToBottom();
 }
 
 /* ================= 主流程 ================= */
 
-function setStatus(t) { const el = document.getElementById('cig_status'); if (el) el.textContent = t; }
+function setStatus(t) {
+    const el = document.getElementById('cig_status');
+    if (el) el.textContent = t;
+}
 
-function showPreview(urls) {
+function openImageModal(src) {
+    const overlay = document.createElement('div');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.85);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out;';
+    const img = document.createElement('img');
+    img.src = src;
+    img.style.cssText = 'max-width:95vw;max-height:92vh;border-radius:8px;box-shadow:0 4px 24px rgba(0,0,0,0.6);';
+    overlay.appendChild(img);
+    overlay.addEventListener('click', () => overlay.remove());
+    document.body.appendChild(overlay);
+}
+
+function showPreview(urls, prompt = '', targetMesId = null) {
     const el = document.getElementById('cig_preview');
     if (!el) return;
     el.innerHTML = '';
-    urls.slice(0, 4).forEach(u => { const img = document.createElement('img'); img.src = u; el.appendChild(img); });
+    urls.slice(0, 4).forEach(u => {
+        const wrap = document.createElement('div');
+        wrap.className = 'cig-preview-item';
+
+        const img = document.createElement('img');
+        img.src = u;
+        img.title = '点击查看大图';
+        img.addEventListener('click', () => openImageModal(u));
+        img.addEventListener('error', () => {
+            const err = document.createElement('small');
+            err.textContent = '⚠ 图片加载失败，可能是防盗链或链接失效';
+            wrap.appendChild(err);
+        });
+
+        const actions = document.createElement('div');
+        actions.className = 'cig-preview-actions';
+        const insertBtn = document.createElement('div');
+        insertBtn.className = 'menu_button';
+        insertBtn.textContent = '插入这张到聊天';
+        insertBtn.addEventListener('click', async () => {
+            try {
+                await insertIntoChat([u], prompt, targetMesId);
+                cigToast('已插入聊天', 'success');
+            } catch (e) {
+                cigToast('插入失败：' + e.message, 'error');
+            }
+        });
+        actions.appendChild(insertBtn);
+
+        wrap.appendChild(img);
+        wrap.appendChild(actions);
+        el.appendChild(wrap);
+    });
 }
 
-async function runGeneration(explicitPrompt, { insert } = {}) {
-    console.log('[custom-imagegen] 开始生图', { explicitPrompt, insert });
+async function runGeneration(explicitPrompt, { insert, targetMesId } = {}) {
+    console.log('[custom-imagegen] 开始生图', { explicitPrompt, insert, targetMesId });
     if (window.__cigGenerating) {
-        cigToast('正在生成中，请等这次完成', 'info');
+        cigToast('正在生成中，请等这次完成或点“取消生图”', 'info');
         return [];
     }
+
     window.__cigGenerating = true;
+    currentAbort = new AbortController();
+    setGeneratingUi(true);
+    const signal = currentAbort.signal;
 
     try {
-        busyStart('正在根据聊天内容写画面描述…');
-        const prompt = await resolvePrompt(explicitPrompt);
-        console.log('[custom-imagegen] 最终提示词：', prompt);
+        busyStart('正在根据当前对话写画面描述…');
+        const prompt = await resolvePrompt(explicitPrompt, targetMesId, signal);
+        if (signal.aborted) throw new Error('已取消生图');
         if (!prompt) throw new Error('没取到提示词');
 
+        updateDraftBox(prompt);
         setStatus('提示词：\n' + prompt);
-        busyStart('生图中，通常需要 10~60 秒，请不要重复点击…');
+        busyStart('生图中，请稍候…');
 
-        const { urls, provider, mode } = await requestImages(prompt);
-        showPreview(urls);
-        if (insert ?? S().autoInsert) await insertIntoChat(urls);
+        const { urls: rawUrls, provider, mode } = await requestImages(prompt, signal);
+        const urls = await persistImages(rawUrls);
+        showPreview(urls, prompt, targetMesId);
+
+        if (insert ?? S().autoInsert) {
+            await insertIntoChat(urls, prompt, targetMesId);
+        }
 
         setStatus(`✓ ${provider.name} (${mode}) · ${urls.length} 张\n提示词：${prompt}`);
         cigToast(`完成：${provider.name}（${mode}），${urls.length} 张`, 'success');
@@ -459,35 +1013,71 @@ async function runGeneration(explicitPrompt, { insert } = {}) {
         return [];
     } finally {
         busyStop();
+        currentAbort = null;
         window.__cigGenerating = false;
+        setGeneratingUi(false);
     }
 }
 
-/* ================= UI ================= */
+/* ================= UI 绑定 ================= */
 
-const FIELD_MAP = [
-    ['cig_name', 'name', 'text'], ['cig_mode', 'mode', 'text'], ['cig_base_url', 'baseUrl', 'text'],
-    ['cig_api_key', 'apiKey', 'text'], ['cig_model', 'model', 'text'], ['cig_size', 'size', 'text'],
-    ['cig_n', 'n', 'number'], ['cig_timeout', 'timeout', 'number'], ['cig_response_format', 'responseFormat', 'text'],
-    ['cig_extra_headers', 'extraHeaders', 'text'], ['cig_body_template', 'bodyTemplate', 'text'],
-    ['cig_context_depth', 'contextDepth', 'number'], ['cig_style_prefix', 'stylePrefix', 'text'],
+const PROVIDER_FIELDS = [
+    ['cig_name', 'name', 'text'],
+    ['cig_enabled', 'enabled', 'checkbox'],
+    ['cig_mode', 'mode', 'text'],
+    ['cig_base_url', 'baseUrl', 'text'],
+    ['cig_api_key', 'apiKey', 'text'],
+    ['cig_model', 'model', 'text'],
+    ['cig_size', 'size', 'text'],
+    ['cig_n', 'n', 'number'],
+    ['cig_timeout', 'timeout', 'number'],
+    ['cig_response_format', 'responseFormat', 'text'],
+    ['cig_extra_headers', 'extraHeaders', 'text'],
+    ['cig_body_template', 'bodyTemplate', 'text'],
+];
+
+const GLOBAL_FIELDS = [
+    ['cig_prompt_source', 'promptSource', 'text'],
+    ['cig_prompt_engine', 'promptEngine', 'text'],
+    ['cig_prompt_base_url', 'promptBaseUrl', 'text'],
+    ['cig_prompt_api_key', 'promptApiKey', 'text'],
+    ['cig_prompt_model', 'promptModel', 'text'],
+    ['cig_prompt_lang', 'promptLang', 'text'],
+    ['cig_context_depth', 'contextDepth', 'number'],
+    ['cig_include_char_card', 'includeCharCard', 'checkbox'],
+    ['cig_include_user_persona', 'includeUserPersona', 'checkbox'],
+    ['cig_style_prefix', 'stylePrefix', 'text'],
+    ['cig_negative_prompt', 'negativePrompt', 'text'],
+    ['cig_insert_mode', 'insertMode', 'text'],
+    ['cig_save_local', 'saveLocal', 'checkbox'],
+    ['cig_auto_insert', 'autoInsert', 'checkbox'],
+    ['cig_auto_gen', 'autoGenerate', 'checkbox'],
+    ['cig_fallback', 'fallback', 'checkbox'],
+    ['cig_show_mes_btn', 'showMesButton', 'checkbox'],
 ];
 
 let suppress = false;
 
+function toggleCustomPromptBox() {
+    const box = document.getElementById('cig_custom_llm_box');
+    if (box) box.classList.toggle('cig-hidden', S().promptEngine !== 'custom_llm');
+}
+
+function setFieldValues(targetObj, fields) {
+    for (const [id, key, kind] of fields) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (kind === 'checkbox') el.checked = !!targetObj[key];
+        else el.value = targetObj[key] ?? '';
+    }
+}
+
 function fillForm() {
     suppress = true;
-    const p = activeProvider();
-    for (const [id, key] of FIELD_MAP) {
-        const el = document.getElementById(id);
-        if (el) el.value = p[key] ?? '';
-    }
-    const s = S();
-    document.getElementById('cig_prompt_source').value = s.promptSource;
-    document.getElementById('cig_auto_insert').checked = !!s.autoInsert;
-    document.getElementById('cig_auto_gen').checked = !!s.autoGenerate;
-    document.getElementById('cig_fallback').checked = !!s.fallback;
+    setFieldValues(activeProvider(), PROVIDER_FIELDS);
+    setFieldValues(S(), GLOBAL_FIELDS);
     renderProviderSelect();
+    toggleCustomPromptBox();
     suppress = false;
 }
 
@@ -499,90 +1089,142 @@ function renderProviderSelect() {
     for (const p of s.providers) {
         const opt = document.createElement('option');
         opt.value = p.id;
-        opt.textContent = `${p.name || '未命名'}${p.model ? ' · ' + p.model : ''}`;
+        const off = p.enabled === false ? '[停用] ' : '';
+        opt.textContent = `${off}${p.name || '未命名'}${p.model ? ' · ' + p.model : ''}`;
         sel.appendChild(opt);
     }
     sel.value = s.activeId;
 }
 
-function bindUi() {
-    for (const [id, key, kind] of FIELD_MAP) {
+function bindFieldGroup(fields, getTarget, onAfterChange) {
+    for (const [id, key, kind] of fields) {
         const el = document.getElementById(id);
         if (!el) continue;
-        el.addEventListener('input', () => {
+        const evt = (kind === 'checkbox' || el.tagName === 'SELECT') ? 'change' : 'input';
+        el.addEventListener(evt, () => {
             if (suppress) return;
-            const p = activeProvider();
-            p[key] = kind === 'number' ? Number(el.value) || 0 : el.value;
+            const target = getTarget();
+            if (kind === 'checkbox') {
+                target[key] = el.checked;
+            } else if (kind === 'number') {
+                const n = Number(el.value);
+                if (!Number.isNaN(n) && el.value !== '') target[key] = n;
+            } else {
+                target[key] = el.value;
+            }
             saveSettingsDebounced();
-            if (key === 'name' || key === 'model') renderProviderSelect();
+            onAfterChange?.(key, target[key]);
         });
     }
+}
 
-    document.getElementById('cig_provider_select').addEventListener('change', (e) => {
-        S().activeId = e.target.value; saveSettingsDebounced(); fillForm();
+function bindUi() {
+    bindFieldGroup(PROVIDER_FIELDS, activeProvider, (key) => {
+        if (key === 'name' || key === 'model' || key === 'enabled') renderProviderSelect();
     });
 
-    document.getElementById('cig_add').addEventListener('click', () => {
-        const s = S(); const p = newProvider({ name: `中转站 ${s.providers.length + 1}` });
-        s.providers.push(p); s.activeId = p.id; saveSettingsDebounced(); fillForm();
+    bindFieldGroup(GLOBAL_FIELDS, S, (key) => {
+        if (key === 'promptEngine') toggleCustomPromptBox();
+        if (key === 'showMesButton') injectMessageButtons();
     });
 
-    document.getElementById('cig_dup').addEventListener('click', () => {
-        const s = S(); const src = activeProvider();
-        const copy = newProvider({ ...src, id: newProvider().id, name: src.name + ' 副本' });
-        s.providers.push(copy); s.activeId = copy.id; saveSettingsDebounced(); fillForm();
+    document.getElementById('cig_provider_select')?.addEventListener('change', (e) => {
+        S().activeId = e.target.value;
+        saveSettingsDebounced();
+        fillForm();
     });
 
-    document.getElementById('cig_del').addEventListener('click', () => {
+    document.getElementById('cig_toggle_key')?.addEventListener('click', () => {
+        const input = document.getElementById('cig_api_key');
+        if (!input) return;
+        input.type = input.type === 'password' ? 'text' : 'password';
+    });
+
+    document.getElementById('cig_add')?.addEventListener('click', () => {
         const s = S();
-        if (s.providers.length <= 1) { setStatus('至少保留一个'); return; }
-        s.providers = s.providers.filter(p => p.id !== s.activeId);
-        s.activeId = s.providers[0].id; saveSettingsDebounced(); fillForm();
+        const p = newProvider({ name: `中转站 ${s.providers.length + 1}` });
+        s.providers.push(p);
+        s.activeId = p.id;
+        saveSettingsDebounced();
+        fillForm();
     });
 
-    document.getElementById('cig_fetch_models').addEventListener('click', async () => {
+    document.getElementById('cig_dup')?.addEventListener('click', () => {
+        const s = S();
+        const src = activeProvider();
+        const copy = newProvider({ ...src, id: newProvider().id, name: src.name + ' 副本' });
+        s.providers.push(copy);
+        s.activeId = copy.id;
+        saveSettingsDebounced();
+        fillForm();
+    });
+
+    document.getElementById('cig_del')?.addEventListener('click', () => {
+        const s = S();
+        if (s.providers.length <= 1) {
+            setStatus('至少保留一个提供商');
+            return;
+        }
+        s.providers = s.providers.filter(p => p.id !== s.activeId);
+        s.activeId = s.providers[0].id;
+        saveSettingsDebounced();
+        fillForm();
+    });
+
+    document.getElementById('cig_fetch_models')?.addEventListener('click', async () => {
         const p = activeProvider();
         try {
             setStatus('拉取模型列表…');
             const ids = await fetchModels(p);
             const imageIds = ids.filter(id => IMAGE_MODEL_RE.test(id) && !NOT_IMAGE_RE.test(id));
             const list = document.getElementById('cig_model_list');
-            list.innerHTML = '';
-            for (const id of imageIds) {
-                const opt = document.createElement('option');
-                opt.value = id;
-                list.appendChild(opt);
+            if (list) {
+                list.innerHTML = '';
+                const source = imageIds.length ? imageIds : ids;
+                for (const id of source) {
+                    const opt = document.createElement('option');
+                    opt.value = id;
+                    list.appendChild(opt);
+                }
             }
-            setStatus(`共 ${ids.length} 个模型，疑似图像 ${imageIds.length} 个：\n${imageIds.slice(0, 15).join('\n') || '（没筛出来，手填模型名）'}`);
+            setStatus(`共 ${ids.length} 个模型，疑似图像 ${imageIds.length} 个：\n${(imageIds.length ? imageIds : ids).slice(0, 20).join('\n')}`);
         } catch (e) {
             setStatus('拉取失败：' + e.message);
         }
     });
 
-    document.getElementById('cig_preview_prompt').addEventListener('click', async () => {
+    document.getElementById('cig_preview_prompt')?.addEventListener('click', async () => {
+        if (window.__cigGenerating) {
+            cigToast('正在执行任务，请稍候', 'info');
+            return;
+        }
         try {
-            setStatus('正在写画面描述…');
+            setStatus('正在根据当前对话生成提示词…');
             const p = await resolvePrompt(null);
-            setStatus('提示词（不会生图）：\n' + p);
-            cigToast('提示词已生成，见扩展面板或控制台');
-            console.log('[custom-imagegen] 提示词预览：', p);
+            updateDraftBox(p);
+            setStatus('提示词已生成（可直接在上方编辑后点「按上方提示词生图」）：\n' + p);
+            cigToast('提示词已生成', 'success');
         } catch (e) {
-            setStatus('写提示词失败：' + e.message);
-            cigToast('写提示词失败：' + e.message, 'error');
+            setStatus('生成提示词失败：' + e.message);
+            cigToast('生成提示词失败：' + e.message, 'error');
         }
     });
 
-    for (const [id, key, isCheck] of [['cig_prompt_source', 'promptSource'], ['cig_auto_insert', 'autoInsert', true], ['cig_auto_gen', 'autoGenerate', true], ['cig_fallback', 'fallback', true]]) {
-        const el = document.getElementById(id);
-        if (!el) continue;
-        el.addEventListener('change', () => { S()[key] = isCheck ? el.checked : el.value; saveSettingsDebounced(); });
-    }
+    document.getElementById('cig_gen_draft')?.addEventListener('click', () => {
+        const draft = (document.getElementById('cig_prompt_draft')?.value || '').trim();
+        if (!draft) {
+            cigToast('上方提示词输入框为空', 'warning');
+            return;
+        }
+        runGeneration(draft, { insert: S().autoInsert });
+    });
 
-    document.getElementById('cig_test').addEventListener('click', () => runGeneration(null, { insert: false }));
-    document.getElementById('cig_gen_chat').addEventListener('click', () => runGeneration(null, { insert: true }));
+    document.getElementById('cig_test')?.addEventListener('click', () => runGeneration(null, { insert: false }));
+    document.getElementById('cig_gen_chat')?.addEventListener('click', () => runGeneration(null, { insert: true }));
+    document.getElementById('cig_cancel')?.addEventListener('click', cancelGeneration);
 }
 
-/* ================= 聊天区按钮 ================= */
+/* ================= 聊天区按钮 & 每条消息按钮 ================= */
 
 function injectChatButton() {
     if (document.getElementById('cig_chat_btn')) return;
@@ -590,7 +1232,7 @@ function injectChatButton() {
     const btn = document.createElement('div');
     btn.id = 'cig_chat_btn';
     btn.className = 'mes_button interactable';
-    btn.title = '自定义生图';
+    btn.title = '根据当前对话生图';
     btn.innerHTML = '<i class="fa-solid fa-image"></i>';
     btn.addEventListener('click', (e) => {
         e.preventDefault();
@@ -615,7 +1257,40 @@ function injectChatButton() {
     }
 }
 
-/* ================= 命令 ================= */
+function injectMessageButtons() {
+    const show = S().showMesButton !== false;
+    const chatEl = document.getElementById('chat');
+    if (!chatEl) return;
+
+    for (const mesEl of chatEl.querySelectorAll('.mes')) {
+        const existing = mesEl.querySelector('.cig_mes_btn');
+        if (!show) {
+            existing?.remove();
+            continue;
+        }
+        if (existing) continue;
+        if (mesEl.getAttribute('is_system') === 'true') continue;
+
+        const container = mesEl.querySelector('.extraMesButtons') || mesEl.querySelector('.mes_buttons');
+        if (!container) continue;
+
+        const btn = document.createElement('div');
+        btn.className = 'mes_button cig_mes_btn interactable fa-solid fa-image';
+        btn.title = '为当前楼层对话生成插图';
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const mesId = Number(mesEl.getAttribute('mesid'));
+            runGeneration(null, {
+                insert: true,
+                targetMesId: Number.isNaN(mesId) ? null : mesId,
+            });
+        });
+        container.prepend(btn);
+    }
+}
+
+/* ================= 命令 & 自动生图 ================= */
 
 function registerSlashCommand() {
     const ctx = getContext();
@@ -626,17 +1301,31 @@ function registerSlashCommand() {
             callback: async (_named, unnamed) => (await runGeneration(unnamed, { insert: true })).length ? '' : '生图失败，见扩展面板',
             helpString: '用自定义提供商生图：/cimg [提示词]',
         }));
-    } catch (e) { console.warn('[custom-imagegen] 命令注册失败', e); }
+    } catch (e) {
+        console.warn('[custom-imagegen] 命令注册失败', e);
+    }
 }
 
-function registerAutoGenerate() {
-    if (!eventSource || !event_types?.MESSAGE_RECEIVED) return;
-    eventSource.on(event_types.MESSAGE_RECEIVED, async (mesId) => {
-        if (!S().autoGenerate || window.__cigGenerating) return;
-        const msg = getContext().chat?.[mesId];
-        if (!msg || msg.is_user || msg.is_system) return;
-        await runGeneration(null, { insert: true });
-    });
+function registerEventHooks() {
+    if (!eventSource || !event_types) return;
+
+    const refreshButtons = () => setTimeout(injectMessageButtons, 50);
+    for (const ev of [event_types.CHAT_CHANGED, event_types.MESSAGE_RENDERED, event_types.MESSAGE_UPDATED, event_types.MESSAGE_SWIPED]) {
+        if (ev) eventSource.on(ev, refreshButtons);
+    }
+
+    if (event_types.MESSAGE_RECEIVED) {
+        eventSource.on(event_types.MESSAGE_RECEIVED, async (mesId) => {
+            if (!S().autoGenerate || window.__cigGenerating) return;
+            const ctx = getContext();
+            const msg = ctx.chat?.[mesId];
+            if (!msg || msg.is_user || msg.is_system || msg.extra?.cig_generated) return;
+            const key = `${ctx.chatId || ''}:${mesId}:${msg.send_date || ''}`;
+            if (key === lastAutoGenKey) return;
+            lastAutoGenKey = key;
+            await runGeneration(null, { insert: true, targetMesId: mesId });
+        });
+    }
 }
 
 jQuery(async () => {
@@ -644,13 +1333,24 @@ jQuery(async () => {
     try {
         const html = await fetch(new URL('./settings.html', import.meta.url)).then(r => r.text());
         document.getElementById('extensions_settings2')?.insertAdjacentHTML('beforeend', html);
-    } catch (e) { console.error('[custom-imagegen] 面板加载失败', e); }
+    } catch (e) {
+        console.error('[custom-imagegen] 面板加载失败', e);
+    }
     fillForm();
     bindUi();
     registerSlashCommand();
-    registerAutoGenerate();
+    registerEventHooks();
     injectChatButton();
-    console.log('[custom-imagegen] v0.6 loaded');
+    injectMessageButtons();
+    console.log('[custom-imagegen] v0.7.0 loaded');
 });
 
-window.CustomImageGen = { requestImages, runGeneration, insertIntoChat, fetchModels, resolvePrompt, S };
+window.CustomImageGen = {
+    requestImages,
+    runGeneration,
+    cancelGeneration,
+    insertIntoChat,
+    fetchModels,
+    resolvePrompt,
+    S,
+};

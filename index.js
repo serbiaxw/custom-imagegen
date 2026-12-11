@@ -55,6 +55,7 @@ const PROVIDER_DEFAULTS = {
 };
 
 const GLOBAL_DEFAULTS = {
+    schemaVersion: 2,
     activeId: '',
     defaultMode: 'last',
     promptEngine: 'st_quiet',
@@ -89,6 +90,11 @@ function S() {
         extension_settings[MODULE] = { providers: [newProvider({ name: '中转站 1' })], ...structuredCloneSafe(GLOBAL_DEFAULTS) };
     }
     const s = extension_settings[MODULE];
+    // 从 v0.7 升级到 v1.x 时，将旧默认 st_raw 迁移为酒馆同款 st_quiet
+    if (!s.schemaVersion || s.schemaVersion < 2) {
+        if (s.promptEngine === 'st_raw') s.promptEngine = 'st_quiet';
+        s.schemaVersion = 2;
+    }
     for (const k of Object.keys(GLOBAL_DEFAULTS)) {
         if (s[k] === undefined) s[k] = structuredCloneSafe(GLOBAL_DEFAULTS[k]);
     }
@@ -433,7 +439,7 @@ async function callCustomPromptLlm(systemPrompt, userPrompt, outerSignal) {
                     { role: 'user', content: userPrompt },
                 ],
                 temperature: 0.35,
-                max_tokens: 500,
+                max_tokens: 1500,
                 stream: false,
             }),
         });
@@ -470,19 +476,26 @@ async function generateScenePrompt(genMode, targetMesId = null, outerSignal = nu
 
     const engine = s.promptEngine || 'st_quiet';
     let rawReply = '';
+    const engineErrors = [];
 
-    // 引擎1：酒馆同款静默上下文 (generateQuietPrompt)
-    if (engine === 'st_quiet' && typeof ctx.generateQuietPrompt === 'function') {
+    const tryQuiet = async () => {
+        if (typeof ctx.generateQuietPrompt !== 'function') return '';
         const visualHint = (!charPrefix && profileBlock && genMode !== 'background' && genMode !== 'me')
             ? `\n[Character visual reference: ${truncateSmart(profileBlock.replace(/\n+/g, ' '), 750)}]`
             : '';
         const quietPrompt = `${tpl}\n${langDirective}${visualHint}`;
-        const reply = await ctx.generateQuietPrompt({ quietPrompt });
-        rawReply = cleanPromptOutput(reply);
-    }
+        try {
+            const reply = await ctx.generateQuietPrompt({ quietPrompt });
+            return cleanPromptOutput(reply);
+        } catch (e) {
+            console.warn('[custom-imagegen] generateQuietPrompt 失败', e);
+            engineErrors.push('generateQuietPrompt: ' + (e?.message || e));
+            return '';
+        }
+    };
 
-    // 引擎2：独立推理 (generateRaw) — 或 st_quiet 返回空时自动接管兜底
-    if (!rawReply && engine !== 'custom_llm' && typeof ctx.generateRaw === 'function') {
+    const tryRaw = async () => {
+        if (typeof ctx.generateRaw !== 'function') return '';
         const systemPrompt = 'You are an expert AI image prompt engineer. Follow the task strictly and output ONLY the visual prompt. Never roleplay, never output <think> reasoning.';
         const userPrompt = [
             `Task (${MODE_LABELS[genMode] || genMode}):\n${tpl}\n${langDirective}`,
@@ -490,11 +503,17 @@ async function generateScenePrompt(genMode, targetMesId = null, outerSignal = nu
             profileBlock ? `\n[Character & User Visual Profile]\n${profileBlock}` : '',
             rows.length ? `\n[Recent Chat Context]\n${rows.join('\n')}` : '',
         ].filter(Boolean).join('\n');
-        const reply = await ctx.generateRaw({ systemPrompt, prompt: userPrompt, responseLength: 500 });
-        rawReply = cleanPromptOutput(reply);
-    }
+        try {
+            // 不强制传小 responseLength，避免思考模型耗尽 max_tokens 触发 "No message generated"
+            const reply = await ctx.generateRaw({ systemPrompt, prompt: userPrompt });
+            return cleanPromptOutput(reply);
+        } catch (e) {
+            console.warn('[custom-imagegen] generateRaw 失败', e);
+            engineErrors.push('generateRaw: ' + (e?.message || e));
+            return '';
+        }
+    };
 
-    // 引擎3：独立快速提示词模型
     if (engine === 'custom_llm') {
         const systemPrompt = 'You are an expert AI image prompt engineer. Follow the task strictly and output ONLY the visual prompt. Never roleplay, never output <think> reasoning.';
         const userPrompt = [
@@ -505,10 +524,17 @@ async function generateScenePrompt(genMode, targetMesId = null, outerSignal = nu
         ].filter(Boolean).join('\n');
         const reply = await callCustomPromptLlm(systemPrompt, userPrompt, outerSignal);
         rawReply = cleanPromptOutput(reply);
+    } else if (engine === 'st_raw') {
+        rawReply = await tryRaw();
+        if (!rawReply) rawReply = await tryQuiet();
+    } else {
+        rawReply = await tryQuiet();
+        if (!rawReply) rawReply = await tryRaw();
     }
 
     if (!rawReply) {
-        throw new Error('提示词生成为空（若主对话模型只输出了 <think> 思考过程，请在插件设置改用「独立推理 generateRaw」或「独立快速提示词模型」）');
+        const detail = engineErrors.length ? `（${engineErrors.join('；')}）` : '';
+        throw new Error(`提示词生成为空${detail}。若主对话模型未连接、或开启了思考模式导致只吐出推理内容，请在插件设置中填写「独立快速提示词模型」`);
     }
     return rawReply;
 }
@@ -1732,7 +1758,7 @@ jQuery(async () => {
     injectWandMenu();
     injectChatButton();
     injectMessageButtons();
-    console.log('[custom-imagegen] v1.0.0 loaded');
+    console.log('[custom-imagegen] v1.0.1 loaded');
 });
 
 window.CustomImageGen = {

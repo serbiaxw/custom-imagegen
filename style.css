@@ -1,1 +1,12 @@
-
+.cig-settings label { display: block; margin-top: 8px; font-size: 0.9em; opacity: 0.9; }
+.cig-settings input.text_pole, .cig-settings textarea.text_pole, .cig-settings select.text_pole { width: 100%; }
+.cig-settings small { display: block; opacity: 0.7; margin-top: 4px; line-height: 1.35; }
+.cig-settings hr { opacity: 0.2; margin: 12px 0; }
+.cig-provider-bar { display: flex; gap: 6px; align-items: center; }
+.cig-provider-bar select { flex: 1; }
+.cig-provider-bar .menu_button { min-width: 32px; justify-content: center; }
+.cig-row { display: flex; gap: 8px; }
+.cig-row > div { flex: 1; }
+.cig-buttons { display: flex; gap: 8px; margin-top: 10px; }
+.cig-status { margin-top: 8px; font-size: 0.85em; white-space: pre-wrap; word-break: break-word; }
+.cig-preview img { max-width: 100%; border-radius: 6px; margin-top: 8px; }

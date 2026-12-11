@@ -1,14 +1,20 @@
-# custom-imagegen (自定义生图 Multi-Provider)
+# custom-imagegen (酒馆原生体验 × 多提供商自定义生图 v1.0.0)
 
-适用于 SillyTavern / 云酒馆的多提供商自定义生图扩展，支持 `images/generations`、`chat/completions` 出图、Gemini 原生 `generateContent`，以及多中转站故障自动切换。
+专为 **SillyTavern / 云酒馆** 打造的自定义多提供商生图扩展：完整复刻酒馆自带生图的**魔法棒子菜单、7 种场景模式、角色专属外貌前缀、生图前微调弹窗与原生消息画廊展示**，底层接入任意自定义 OpenAI / Gemini / 中转站生图 API。
 
-## 主要特性
+## 核心功能
 
-- **准确贴合当前角色卡对话**：支持 `generateRaw` 独立推理 / 独立快速提示词模型，自动携带角色卡外貌、故事背景与玩家人设，清理 `<think>` 思考过程、状态栏及旧图片，精准绘制当前最新回合画面。
-- **多提示词格式支持**：可选英文关键词（Flux/SD）、英文自然语言（GPT-Image/Gemini）、中文自然语言（Seedream/Kolors/Qwen），支持预览并直接微调后再生成。
-- **消息快捷按钮 & 无污染插入**：每条消息旁均可一键生成该楼层对应的插图，默认附加到消息媒体栏（`extra.media`），并自动将 Base64 转存为酒馆本地图片文件避免聊天体积膨胀。
-- **更稳更快的接口调度**：支持 SSE 流式读取、随时取消请求、401/403/429 快速跳过无效重试、Base URL 自动补全 `/v1`。
+- **魔法棒（✨）子菜单 & 7 大生图模式**：
+  - 角色全身 (`you`)、角色的脸 (`face`)、用户 (`me`)、整个故事 (`scene`)、最后一条消息 (`last`)、最后一条原始消息 (`raw_last`)、纯背景 (`background`)，外加自由输入提示词。
+- **角色专属外貌锁定**：
+  - 按角色卡自动保存正面/负面外貌前缀，支持一键从长角色卡中段精准提取外貌/穿着，或让 AI 直接总结成固定 Tag，从此不再画错发色和衣服。
+- **三种提示词引擎 + 思维链过滤**：
+  - 支持酒馆同款 `generateQuietPrompt`、`generateRaw` 独立推理，以及独立快速提示词模型（不占主对话通道），自动清理 `<think>` 思考过程。
+- **酒馆原生画廊 & 本地持久化**：
+  - 使用酒馆原生 `MEDIA_DISPLAY.GALLERY` 与 `saveBase64AsFile`，支持放大镜、消息切换、删除、左右翻页及同步进酒馆图库。
+- **多中转站无缝调度**：
+  - 支持 `images/generations`、`chat/completions`（流式 SSE）、Gemini 原生 `:generateContent`，自动切换、随时取消、按模式自动适配横竖比例。
 
-## 命令
+## 斜杠命令
 
-- `/cimg [可选提示词]`：按指定提示词（或当前对话场景）生成图片并插入聊天。
+- `/cimg [you|face|me|scene|last|raw_last|background|自定义提示词]`

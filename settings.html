@@ -6,7 +6,9 @@
     </div>
     <div class="inline-drawer-content">
 
-      <label>当前生图提供商</label>
+      <div class="cig-section-title">1. 生图 API 提供商</div>
+
+      <label>当前提供商</label>
       <div class="cig-provider-bar">
         <select id="cig_provider_select" class="text_pole"></select>
         <div id="cig_add" class="menu_button" title="新增">＋</div>
@@ -26,10 +28,10 @@
 
       <label>接口模式</label>
       <select id="cig_mode" class="text_pole">
-        <option value="auto">auto（自动猜接口）</option>
-        <option value="images">images（/images/generations）</option>
-        <option value="chat">chat（/chat/completions 出图）</option>
-        <option value="gemini">gemini（原生 generateContent）</option>
+        <option value="auto">auto（自动识别接口）</option>
+        <option value="images">images（/v1/images/generations）</option>
+        <option value="chat">chat（/v1/chat/completions 出图）</option>
+        <option value="gemini">gemini（原生 :generateContent）</option>
       </select>
 
       <label>Base URL</label>
@@ -44,7 +46,7 @@
       <label>生图模型</label>
       <div class="cig-provider-bar">
         <input id="cig_model" class="text_pole" list="cig_model_list" placeholder="gpt-image-1 / gpt-4o-image / gemini-2.5-flash-image">
-        <div id="cig_fetch_models" class="menu_button" title="从该站拉取模型列表">⟳</div>
+        <div id="cig_fetch_models" class="menu_button" title="拉取模型列表">⟳</div>
       </div>
       <datalist id="cig_model_list"></datalist>
 
@@ -62,42 +64,32 @@
       </select>
 
       <details class="cig-details">
-        <summary>高级请求参数（请求头 / 请求体模板）</summary>
+        <summary>高级请求参数（请求头 / 自定义 JSON 模板）</summary>
         <label>附加请求头（JSON，可选）</label>
         <textarea id="cig_extra_headers" class="text_pole" rows="2" placeholder='{"X-Token":"xxx"}'></textarea>
 
-        <label>请求体模板（可选，支持 {{model}} {{prompt}} {{negative_prompt}} {{size}} {{n}}）</label>
+        <label>请求体模板（支持 {{model}} {{prompt}} {{negative_prompt}} {{size}} {{width}} {{height}} {{n}}）</label>
         <textarea id="cig_body_template" class="text_pole" rows="3"
           placeholder='{"model": {{model}}, "prompt": {{prompt}}, "size": {{size}}}'></textarea>
       </details>
 
       <hr>
 
-      <label>提示词来源</label>
-      <select id="cig_prompt_source" class="text_pole">
-        <option value="llm_scene">当前聊天场景（AI 总结此刻画面，推荐）</option>
-        <option value="last_ai">最近一条 AI 回复原文</option>
-        <option value="last_user">最近一条我的消息原文</option>
-        <option value="textarea">输入框当前内容</option>
-      </select>
-
-      <label>画面提示词生成引擎</label>
-      <select id="cig_prompt_engine" class="text_pole">
-        <option value="st_raw">酒馆独立推理 generateRaw（不带扮演预设，最推荐）</option>
-        <option value="custom_llm">独立快速模型（不占主对话通道，最快）</option>
-        <option value="st_quiet">酒馆静默对话 generateQuietPrompt（兼容旧版）</option>
-      </select>
-
-      <div id="cig_custom_llm_box" class="cig-subbox">
-        <label>独立提示词模型 Base URL（留空则复用当前生图站）</label>
-        <input id="cig_prompt_base_url" class="text_pole" placeholder="https://api.deepseek.com/v1">
-        <label>独立提示词模型 API Key（留空则复用当前生图站）</label>
-        <input id="cig_prompt_api_key" class="text_pole" type="password" placeholder="sk-...">
-        <label>独立提示词模型名（如 deepseek-chat / gpt-4o-mini / gemini-2.5-flash）</label>
-        <input id="cig_prompt_model" class="text_pole" placeholder="deepseek-chat">
-      </div>
+      <div class="cig-section-title">2. 提示词引擎与角色外貌（对齐酒馆自带生图）</div>
 
       <div class="cig-row">
+        <div>
+          <label>快捷按钮默认生图模式</label>
+          <select id="cig_default_mode" class="text_pole">
+            <option value="last">最后一条消息 (last)</option>
+            <option value="you">角色全身照 (you)</option>
+            <option value="face">角色的脸特写 (face)</option>
+            <option value="scene">整个故事场景 (scene)</option>
+            <option value="me">用户外貌 (me)</option>
+            <option value="raw_last">最后一条原始消息 (raw_last)</option>
+            <option value="background">纯背景风景 (background)</option>
+          </select>
+        </div>
         <div>
           <label>提示词格式/语言</label>
           <select id="cig_prompt_lang" class="text_pole">
@@ -106,61 +98,97 @@
             <option value="zh_natural">中文自然语言（Seedream/Kolors/Qwen）</option>
           </select>
         </div>
+      </div>
+
+      <label>提示词生成引擎</label>
+      <select id="cig_prompt_engine" class="text_pole">
+        <option value="st_quiet">酒馆同款静默上下文 generateQuietPrompt（复刻自带生图，推荐）</option>
+        <option value="st_raw">酒馆独立推理 generateRaw（强破限/思考模型防跑偏）</option>
+        <option value="custom_llm">独立快速提示词模型（不占主对话通道，最快）</option>
+      </select>
+
+      <div id="cig_custom_llm_box" class="cig-subbox cig-hidden">
+        <label>独立提示词模型 Base URL（留空则复用当前生图站）</label>
+        <input id="cig_prompt_base_url" class="text_pole" placeholder="https://api.deepseek.com/v1">
+        <label>独立提示词模型 API Key（留空则复用当前生图站）</label>
+        <input id="cig_prompt_api_key" class="text_pole" type="password" placeholder="sk-...">
+        <label>独立提示词模型名（如 deepseek-chat / gpt-4o-mini / gemini-2.5-flash）</label>
+        <input id="cig_prompt_model" class="text_pole" placeholder="deepseek-chat">
+      </div>
+
+      <div id="cig_char_block" class="cig-subbox">
+        <div class="cig-char-header">
+          <span>当前角色专属外貌前缀：<b id="cig_char_name">未选择角色</b></span>
+          <div class="cig-buttons-inline">
+            <div id="cig_extract_char" class="menu_button" title="从角色卡描述自动提取外貌/穿着">提取原文</div>
+            <div id="cig_ai_char_tags" class="menu_button" title="让 AI 把角色卡外貌总结成绘图标签">AI 总结标签</div>
+          </div>
+        </div>
+        <textarea id="cig_char_prompt" class="text_pole" rows="2"
+          placeholder="固定外貌特征，如：1girl, long purple hair, purple eyes, black jacket, purple shirt, purple skirt, black heels"></textarea>
+        <label>当前角色专属负面词（可选）</label>
+        <input id="cig_char_negative" class="text_pole" placeholder="不希望出现在该角色身上的特征">
+      </div>
+
+      <label>全局画风前缀</label>
+      <input id="cig_style_prefix" class="text_pole" placeholder="best quality, masterpiece, absurdres, aesthetic">
+
+      <label>全局负面提示词（chat/gemini 或模板 {{negative_prompt}} 生效）</label>
+      <input id="cig_negative_prompt" class="text_pole" placeholder="lowres, bad anatomy, bad hands, blurry, watermark">
+
+      <div class="cig-row">
         <div>
-          <label>读取最近消息数</label>
+          <label>参考聊天条数（独立推理/独立模型用）</label>
           <input id="cig_context_depth" class="text_pole" type="number" min="2" max="50">
         </div>
       </div>
 
+      <details class="cig-details">
+        <summary>查看 / 自定义 7 种生图模式提示词模板</summary>
+        <div id="cig_templates_box" class="cig-templates-box"></div>
+        <div class="cig-buttons">
+          <div id="cig_reset_templates" class="menu_button">恢复默认模板</div>
+        </div>
+      </details>
+
+      <hr>
+
+      <div class="cig-section-title">3. 出图展示与交互设置</div>
+
+      <label>插入聊天方式</label>
+      <select id="cig_insert_mode" class="text_pole">
+        <option value="new_msg">独立原生画廊消息（与酒馆自带生图效果一致，推荐）</option>
+        <option value="attach">附加到当前/最新 AI 消息下方媒体栏</option>
+      </select>
+
       <div class="cig-check-grid">
-        <label class="checkbox_label"><input id="cig_include_char_card" type="checkbox"> 携带角色卡外貌/场景</label>
-        <label class="checkbox_label"><input id="cig_include_user_persona" type="checkbox"> 携带我的人设外貌</label>
-      </div>
-
-      <label>画风前缀（会加在提示词最前面）</label>
-      <input id="cig_style_prefix" class="text_pole" placeholder="masterpiece, best quality, anime style">
-
-      <label>负面提示词（在 chat/gemini 或模板 {{negative_prompt}} 中生效）</label>
-      <input id="cig_negative_prompt" class="text_pole" placeholder="lowres, blurry, extra fingers, text, watermark">
-
-      <label>提示词预览 / 可直接修改后再生成</label>
-      <textarea id="cig_prompt_draft" class="text_pole" rows="3" placeholder="点击下方「生成提示词」可预览并编辑即将发送给生图模型的描述…"></textarea>
-
-      <div class="cig-buttons">
-        <div id="cig_preview_prompt" class="menu_button">生成提示词（不生图）</div>
-        <div id="cig_gen_draft" class="menu_button">按上方提示词生图</div>
+        <label class="checkbox_label"><input id="cig_refine_mode" type="checkbox"> 生图前弹窗确认/微调提示词</label>
+        <label class="checkbox_label"><input id="cig_wand_visible" type="checkbox"> 独立图片消息设为聊天可见</label>
+        <label class="checkbox_label"><input id="cig_save_local" type="checkbox"> 自动转存酒馆本地图库</label>
+        <label class="checkbox_label"><input id="cig_auto_aspect" type="checkbox"> 按模式自动切换横竖图尺寸</label>
+        <label class="checkbox_label"><input id="cig_auto_bg" type="checkbox"> 背景模式同步设为聊天背景</label>
+        <label class="checkbox_label"><input id="cig_auto_insert" type="checkbox"> 生成后自动插入聊天</label>
+        <label class="checkbox_label"><input id="cig_auto_gen" type="checkbox"> AI 回复后自动生图（花钱）</label>
+        <label class="checkbox_label"><input id="cig_fallback" type="checkbox"> 失败自动切换其它提供商</label>
+        <label class="checkbox_label"><input id="cig_show_mes_btn" type="checkbox"> 每条消息旁显示重绘/生图按钮</label>
       </div>
 
       <hr>
 
-      <div class="cig-row">
-        <div>
-          <label>插入聊天方式</label>
-          <select id="cig_insert_mode" class="text_pole">
-            <option value="media">附加到当前消息媒体栏（推荐，不污染对话）</option>
-            <option value="system_msg">独立图片消息（自动跳过上下文）</option>
-            <option value="user_msg">用户消息（兼容旧版，自动跳过上下文）</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="cig-check-grid">
-        <label class="checkbox_label"><input id="cig_auto_insert" type="checkbox"> 生成后自动插入聊天</label>
-        <label class="checkbox_label"><input id="cig_save_local" type="checkbox"> Base64 自动转存酒馆本地文件</label>
-        <label class="checkbox_label"><input id="cig_auto_gen" type="checkbox"> AI 新消息后自动生图（花钱）</label>
-        <label class="checkbox_label"><input id="cig_fallback" type="checkbox"> 失败自动切换其它提供商</label>
-        <label class="checkbox_label"><input id="cig_show_mes_btn" type="checkbox"> 每条消息旁显示生图按钮</label>
-      </div>
+      <label>提示词预览 / 可直接修改后生图</label>
+      <textarea id="cig_prompt_draft" class="text_pole" rows="3" placeholder="点击「仅生成提示词」可先看 AI 写的画面描述，满意再点「按上方提示词生图」…"></textarea>
 
       <div class="cig-buttons">
-        <div id="cig_gen_chat" class="menu_button">用最近消息生图</div>
-        <div id="cig_test" class="menu_button">测试当前站（不插入）</div>
+        <div id="cig_preview_prompt" class="menu_button">仅生成提示词</div>
+        <div id="cig_gen_draft" class="menu_button">按上方提示词生图</div>
+        <div id="cig_gen_chat" class="menu_button">立即生图</div>
+        <div id="cig_test" class="menu_button">测试当前站(不插聊天)</div>
         <div id="cig_cancel" class="menu_button cig-hidden">取消生图</div>
       </div>
 
       <div id="cig_status" class="cig-status"></div>
       <div id="cig_preview" class="cig-preview"></div>
-      <small>命令：<code>/cimg 提示词</code>；原始响应在控制台 <code>window.__cigLastRaw</code></small>
+      <small>斜杠命令：<code>/cimg [you|face|me|scene|last|raw_last|background|自定义提示词]</code>；原始响应在控制台 <code>window.__cigLastRaw</code></small>
     </div>
   </div>
 </div>

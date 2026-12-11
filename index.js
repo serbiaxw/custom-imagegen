@@ -513,6 +513,69 @@ async function fetchModels(p) {
 
 /* ================= 上下文清理 & 角色卡提取 ================= */
 
+function cleanPreserveLines(raw) {
+    let t = String(raw || '');
+    t = t.replace(/<(think|thinking|thought|reasoning|analysis|status|details|style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n');
+    t = t.replace(/<(think|thinking|thought|reasoning)\b[^>]*>[\s\S]*$/gi, '\n');
+    t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
+    t = t.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    t = t.replace(/<[^>]+>/g, '');
+    return t
+        .split(/\r?\n/)
+        .map(line => line.replace(/[ \t]+/g, ' ').trimEnd())
+        .filter(line => line.trim())
+        .join('\n');
+}
+
+const VISUAL_HEADING_RE = /^(?:[#*\-\s]*)(外貌|外观|长相|面容|面部|体型|身材|身高|发型|发色|头发|眼睛|瞳色|眸|肤色|特征|穿着|穿搭|服装|服饰|衣着|着装|配饰|饰品|外观设定|外貌描写|穿着风格|appearance|looks|physical|hair|eyes|skin|body|height|outfit|clothing|clothes|attire|dress|costume|accessories)\b/i;
+const VISUAL_INLINE_RE = /(外貌|外观|长相|发型|发色|长发|短发|眼瞳|瞳色|肤色|身高|身材|穿着|穿搭|外套|衬衫|长裙|短裙|连衣裙|高跟鞋|礼服|制服|配饰|手链|耳钉|项链|紫发|黑发|金发|银发|白发|appearance|hair|eyes|outfit|wearing|dress|skirt|jacket|coat|shoes|heels)/i;
+const SECTION_TOP_RE = /^[A-Za-z0-9_\u4e00-\u9fa5（）()]{1,20}\s*[:：]\s*$/;
+
+function extractVisualProfile(rawText, maxLen = 1100) {
+    const cleaned = cleanPreserveLines(rawText);
+    if (!cleaned) return '';
+
+    const lines = cleaned.split('\n');
+    const visualLines = [];
+    const identityLines = [];
+    let inVisualSection = false;
+    let sectionIndent = -1;
+
+    for (const line of lines) {
+        const trimmed = line.trim();
+        const indent = line.length - line.trimStart().length;
+
+        // 判断是否进入或退出顶层/子级分节（如 "外貌描写:"、"穿着风格:"）
+        if (VISUAL_HEADING_RE.test(trimmed)) {
+            inVisualSection = true;
+            sectionIndent = indent;
+            visualLines.push(trimmed);
+            continue;
+        }
+        if (inVisualSection) {
+            const isSiblingOrHigherHeader = indent <= sectionIndent && !/^[-*•]/.test(trimmed) && /[:：]/.test(trimmed);
+            if (isSiblingOrHigherHeader || (indent === 0 && SECTION_TOP_RE.test(trimmed))) {
+                inVisualSection = false;
+            } else {
+                visualLines.push(trimmed);
+                continue;
+            }
+        }
+
+        if (/^(?:[-*•]\s*)?(?:名称|姓名|性别|年龄|种族|身份|name|gender|age|species)\s*[:：]/i.test(trimmed)) {
+            identityLines.push(trimmed);
+        } else if (VISUAL_INLINE_RE.test(trimmed) && trimmed.length <= 160) {
+            visualLines.push(trimmed);
+        }
+    }
+
+    const picked = [...identityLines.slice(0, 4), ...visualLines].join(' | ');
+    if (picked.trim().length >= 40) {
+        return picked.slice(0, maxLen);
+    }
+    return truncateSmart(cleaned.replace(/\n+/g, ' '), maxLen);
+}
+
 function cleanMessageForScene(raw) {
     let t = String(raw || '');
     // 移除思考过程、状态栏、折叠块、样式脚本及隐藏标签内的全部内容
@@ -574,19 +637,19 @@ function extractCharacterAndPersona(ctx, recentSpeakers) {
             const members = Array.isArray(grp?.members) ? grp.members : [];
             const matchedChars = ctx.characters.filter(c => members.includes(c.avatar) || recentSpeakers.has(c.name));
             for (const ch of matchedChars.slice(0, 3)) {
-                const desc = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.description)), 500);
-                if (desc) parts.push(`角色「${ch.name}」外貌/设定：${desc}`);
+                const desc = extractVisualProfile(substituteText(ctx, ch.description), 550);
+                if (desc) parts.push(`角色「${ch.name}」外貌/服装：${desc}`);
             }
         } else if (ctx.characterId !== undefined && ctx.characterId !== null) {
             const ch = ctx.characters?.[ctx.characterId];
             if (ch) {
                 const charBits = [];
-                const desc = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.description)), 900);
-                const personality = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.personality)), 260);
-                const scenario = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.scenario)), 360);
-                if (desc) charBits.push(`外貌与设定：${desc}`);
-                if (personality) charBits.push(`气质性格：${personality}`);
-                if (scenario) charBits.push(`当前故事背景：${scenario}`);
+                const desc = extractVisualProfile(substituteText(ctx, ch.description), 1100);
+                const personality = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.personality)), 220);
+                const scenario = truncateSmart(cleanMessageForScene(substituteText(ctx, ch.scenario)), 320);
+                if (desc) charBits.push(`外貌与服装：${desc}`);
+                if (personality) charBits.push(`气质神态：${personality}`);
+                if (scenario) charBits.push(`当前背景：${scenario}`);
                 if (charBits.length) {
                     parts.push(`角色「${ch.name || ctx.name2 || 'Character'}」资料：\n${charBits.join('\n')}`);
                 }
@@ -598,7 +661,7 @@ function extractCharacterAndPersona(ctx, recentSpeakers) {
         const personaRaw = ctx.powerUserSettings?.persona_description
             || document.querySelector('#persona_description')?.value
             || '';
-        const persona = truncateSmart(cleanMessageForScene(substituteText(ctx, personaRaw)), 400);
+        const persona = extractVisualProfile(substituteText(ctx, personaRaw), 400);
         if (persona) {
             parts.push(`玩家「${ctx.name1 || 'User'}」外貌/人设：${persona}`);
         }
@@ -625,11 +688,12 @@ function cleanPromptText(t) {
 }
 
 function withStyle(prompt) {
+    const p = String(prompt || '').trim();
+    if (!p) return '';
     const style = String(S().stylePrefix || '').trim();
-    if (!style) return prompt;
-    if (!prompt) return style;
-    if (prompt.toLowerCase().startsWith(style.toLowerCase())) return prompt;
-    return `${style}, ${prompt}`;
+    if (!style) return p;
+    if (p.toLowerCase().startsWith(style.toLowerCase())) return p;
+    return `${style}, ${p}`;
 }
 
 function buildScenePromptInputs(targetMesId = null) {
@@ -797,12 +861,21 @@ async function resolvePrompt(explicit, targetMesId = null, outerSignal = null) {
     const s = S();
     if (s.promptSource === 'textarea') {
         const v = (document.querySelector('#send_textarea')?.value || '').trim();
+        if (!v) throw new Error('输入框当前为空，请先输入画面描述，或将「提示词来源」改为「当前聊天场景」');
         return withStyle(v);
     }
     if (s.promptSource === 'llm_scene') {
         return withStyle(await scenePromptFromChat(targetMesId, outerSignal));
     }
-    const rawMsg = getLastMessage(s.promptSource !== 'last_ai', targetMesId);
+    const wantUser = s.promptSource !== 'last_ai';
+    const rawMsg = getLastMessage(wantUser, targetMesId);
+    if (!rawMsg) {
+        throw new Error(
+            wantUser
+                ? '你还没有发过消息，当前「提示词来源」为「最近一条我的消息原文」；请改为「当前聊天场景（AI 总结此刻画面）」后再试'
+                : '当前聊天没有找到 AI 回复内容'
+        );
+    }
     return withStyle(truncateSmart(rawMsg, 700));
 }
 
@@ -1342,7 +1415,7 @@ jQuery(async () => {
     registerEventHooks();
     injectChatButton();
     injectMessageButtons();
-    console.log('[custom-imagegen] v0.7.0 loaded');
+    console.log('[custom-imagegen] v0.7.1 loaded');
 });
 
 window.CustomImageGen = {

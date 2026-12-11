@@ -8,7 +8,16 @@ const PROVIDER_DEFAULTS = {
     size: '1024x1024', n: 1, responseFormat: '', timeout: 180,
     extraHeaders: '', bodyTemplate: '', enabled: true,
 };
-const GLOBAL_DEFAULTS = { promptSource: 'last_user', autoInsert: true, autoGenerate: false, fallback: true, activeId: '' };
+
+const GLOBAL_DEFAULTS = {
+    promptSource: 'llm_scene',
+    contextDepth: 10,
+    stylePrefix: 'masterpiece, best quality, highly detailed, cinematic lighting',
+    autoInsert: true,
+    autoGenerate: false,
+    fallback: true,
+    activeId: '',
+};
 
 function newProvider(patch = {}) {
     return Object.assign({ id: crypto.randomUUID?.() || String(Date.now() + Math.random()) }, PROVIDER_DEFAULTS, patch);
@@ -30,7 +39,38 @@ function activeProvider() {
     return p;
 }
 
-/* ---------- URL / 请求 ---------- */
+/* ================= 提示条 ================= */
+
+let busyToast = null;
+
+function cigToast(msg, type = 'info') {
+    try {
+        if (typeof toastr !== 'undefined' && typeof toastr[type] === 'function') {
+            toastr[type](msg, '自定义生图', { timeOut: 5000, extendedTimeOut: 2000, positionClass: 'toast-bottom-right' });
+        }
+    } catch (e) { /* ignore */ }
+    console.log('[custom-imagegen][' + type + ']', msg);
+}
+
+function busyStart(msg) {
+    busyStop();
+    try {
+        if (typeof toastr !== 'undefined') {
+            busyToast = toastr.info(msg, '自定义生图', {
+                timeOut: 0, extendedTimeOut: 0, closeButton: true,
+                positionClass: 'toast-bottom-right', tapToDismiss: false,
+            });
+        }
+    } catch (e) { /* ignore */ }
+    console.log('[custom-imagegen] ' + msg);
+}
+
+function busyStop() {
+    try { busyToast?.remove?.(); } catch (e) { /* ignore */ }
+    busyToast = null;
+}
+
+/* ================= URL / 请求 ================= */
 
 function cleanBase(p) {
     return String(p.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/(images\/generations|chat\/completions|models)$/i, '');
@@ -81,7 +121,7 @@ function buildBody(p, prompt, mode) {
     return body;
 }
 
-/* ---------- 响应解析 ---------- */
+/* ================= 响应解析 ================= */
 
 function collectFromText(text, out) {
     if (!text) return;
@@ -168,7 +208,7 @@ function extractFromSse(text) {
     return uniq;
 }
 
-/* ---------- 模式猜测 ---------- */
+/* ================= 模式猜测 ================= */
 
 function guessMode(model) {
     const m = String(model || '').toLowerCase();
@@ -183,7 +223,7 @@ function orderedModes(p) {
     return [guess, ...['images', 'chat', 'gemini'].filter(m => m !== guess)];
 }
 
-/* ---------- 请求 ---------- */
+/* ================= 生图请求 ================= */
 
 async function callProvider(p, prompt, mode) {
     if (!p.model && mode !== 'images') throw new Error('未填写模型');
@@ -236,7 +276,7 @@ async function requestImages(prompt) {
     throw new Error(errors.join('\n'));
 }
 
-/* ---------- 模型列表 ---------- */
+/* ================= 模型列表 ================= */
 
 const IMAGE_MODEL_RE = /(image|dall-?e|flux|stable-?diffusion|kolors|seedream|imagen|banana|qwen|wanx|hunyuan|kling|midjourney|recraft|ideogram|grok|sd[-_]?\d|mj[-_])/i;
 const NOT_IMAGE_RE = /(embed|rerank|tts|whisper|audio|moderation)/i;
@@ -254,7 +294,7 @@ async function fetchModels(p) {
     return ids;
 }
 
-/* ---------- 提示词 ---------- */
+/* ================= 提示词构建 ================= */
 
 function stripTags(t) { return String(t || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
 
@@ -268,14 +308,103 @@ function getLastMessage(isUser) {
     return '';
 }
 
-function resolvePrompt(explicit) {
-    if (explicit && String(explicit).trim()) return String(explicit).trim();
-    const s = S();
-    if (s.promptSource === 'textarea') return (document.querySelector('#send_textarea')?.value || '').trim();
-    return stripTags(getLastMessage(s.promptSource !== 'last_ai'));
+function cleanPromptText(t) {
+    let s = String(t || '').trim();
+    s = s.replace(/^```[\s\S]*?\n/, '').replace(/```$/g, '');
+    s = s.replace(/^\s*(image\s*)?prompt\s*[:：]\s*/i, '');
+    s = s.replace(/^["'“”]+|["'“”]+$/g, '');
+    s = s.replace(/\s+/g, ' ').trim();
+    return s.slice(0, 900);
 }
 
-/* ---------- 插入聊天 ---------- */
+function withStyle(prompt) {
+    const style = String(S().stylePrefix || '').trim();
+    if (!style) return prompt;
+    if (!prompt) return style;
+    // 避免重复叠加
+    if (prompt.toLowerCase().startsWith(style.toLowerCase())) return prompt;
+    return `${style}, ${prompt}`;
+}
+
+async function callQuietPrompt(instruction) {
+    const ctx = getContext();
+    const fn = ctx.generateQuietPrompt;
+    if (typeof fn !== 'function') throw new Error('当前 ST 版本不支持 generateQuietPrompt');
+
+    try {
+        const r = await fn.call(ctx, { quietPrompt: instruction, quietToLoud: false, skipWIAN: true, responseLength: 220 });
+        if (typeof r === 'string' && r.trim()) return r.trim();
+    } catch (e) {
+        console.warn('[custom-imagegen] object 形式 generateQuietPrompt 失败，改用字符串形式', e);
+    }
+
+    const r2 = await fn.call(ctx, instruction, false, true);
+    return String(r2 || '').trim();
+}
+
+async function scenePromptFromChat() {
+    const s = S();
+    const depth = Math.max(2, Number(s.contextDepth) || 10);
+    const ctx = getContext();
+    const chat = ctx.chat || [];
+
+    const rows = [];
+    for (let i = chat.length - 1; i >= 0 && rows.length < depth; i--) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        const who = m.is_user ? (ctx.name1 || 'User') : (m.name || ctx.name2 || 'Character');
+        const text = stripTags(m.mes).slice(0, 900);
+        if (!text) continue;
+        rows.unshift(`${who}: ${text}`);
+    }
+    if (!rows.length) throw new Error('聊天记录为空，无法生成场景提示词');
+
+    let charInfo = '';
+    try {
+        const ch = ctx.characters?.[ctx.characterId];
+        if (ch?.description) charInfo = '\n角色设定参考（仅用于外貌/服装，不要照抄文字）：' + stripTags(ch.description).slice(0, 600);
+    } catch (e) { /* ignore */ }
+
+    const instruction = [
+        '你是 AI 绘图提示词工程师。请阅读下面的角色扮演聊天记录，判断【此刻画面】。',
+        '输出一段用于文生图模型的提示词，要求：',
+        '1. 用英文输出，逗号分隔的关键词或短句，不要整段句子；',
+        '2. 覆盖：画面主体与人数、人物外貌与服装、动作与姿势、表情、所处环境、时间与光线、镜头与景别、画风；',
+        '3. 不要包含对话内容、不要解释、不要加引号、不要加 "Prompt:" 前缀；',
+        '4. 长度 60~120 个英文词；',
+        '5. 只输出提示词本身。',
+        charInfo,
+        '',
+        '聊天记录：',
+        rows.join('\n'),
+    ].join('\n');
+
+    let out = '';
+    try { out = await callQuietPrompt(instruction); }
+    catch (e) { console.warn('[custom-imagegen] 生成场景提示词失败，使用兜底方案', e); }
+
+    if (!out) {
+        const last = stripTags(getLastMessage(false) || getLastMessage(true)).slice(0, 400);
+        out = last ? `illustration of the following scene: ${last}` : '';
+    }
+    return cleanPromptText(out);
+}
+
+async function resolvePrompt(explicit) {
+    if (explicit && String(explicit).trim()) return withStyle(String(explicit).trim());
+
+    const s = S();
+    if (s.promptSource === 'textarea') {
+        const v = (document.querySelector('#send_textarea')?.value || '').trim();
+        return withStyle(v);
+    }
+    if (s.promptSource === 'llm_scene') {
+        return withStyle(await scenePromptFromChat());
+    }
+    return withStyle(stripTags(getLastMessage(s.promptSource !== 'last_ai')));
+}
+
+/* ================= 插入聊天 ================= */
 
 async function insertIntoChat(urls) {
     const ctx = getContext();
@@ -288,9 +417,10 @@ async function insertIntoChat(urls) {
     if (typeof script.scrollChatToBottom === 'function') script.scrollChatToBottom();
 }
 
-/* ---------- UI ---------- */
+/* ================= 主流程 ================= */
 
 function setStatus(t) { const el = document.getElementById('cig_status'); if (el) el.textContent = t; }
+
 function showPreview(urls) {
     const el = document.getElementById('cig_preview');
     if (!el) return;
@@ -299,27 +429,48 @@ function showPreview(urls) {
 }
 
 async function runGeneration(explicitPrompt, { insert } = {}) {
+    console.log('[custom-imagegen] 开始生图', { explicitPrompt, insert });
+    if (window.__cigGenerating) {
+        cigToast('正在生成中，请等这次完成', 'info');
+        return [];
+    }
+    window.__cigGenerating = true;
+
     try {
-        const prompt = resolvePrompt(explicitPrompt);
+        busyStart('正在根据聊天内容写画面描述…');
+        const prompt = await resolvePrompt(explicitPrompt);
+        console.log('[custom-imagegen] 最终提示词：', prompt);
         if (!prompt) throw new Error('没取到提示词');
-        setStatus('生成中…');
+
+        setStatus('提示词：\n' + prompt);
+        busyStart('生图中，通常需要 10~60 秒，请不要重复点击…');
+
         const { urls, provider, mode } = await requestImages(prompt);
         showPreview(urls);
         if (insert ?? S().autoInsert) await insertIntoChat(urls);
-        setStatus(`✓ ${provider.name} (${mode}) · ${urls.length} 张`);
+
+        setStatus(`✓ ${provider.name} (${mode}) · ${urls.length} 张\n提示词：${prompt}`);
+        cigToast(`完成：${provider.name}（${mode}），${urls.length} 张`, 'success');
         return urls;
     } catch (e) {
-        console.error('[custom-imagegen]', e);
+        console.error('[custom-imagegen] 失败', e);
         setStatus('✗ 失败：\n' + e.message);
+        cigToast('失败：' + e.message, 'error');
         return [];
+    } finally {
+        busyStop();
+        window.__cigGenerating = false;
     }
 }
+
+/* ================= UI ================= */
 
 const FIELD_MAP = [
     ['cig_name', 'name', 'text'], ['cig_mode', 'mode', 'text'], ['cig_base_url', 'baseUrl', 'text'],
     ['cig_api_key', 'apiKey', 'text'], ['cig_model', 'model', 'text'], ['cig_size', 'size', 'text'],
     ['cig_n', 'n', 'number'], ['cig_timeout', 'timeout', 'number'], ['cig_response_format', 'responseFormat', 'text'],
     ['cig_extra_headers', 'extraHeaders', 'text'], ['cig_body_template', 'bodyTemplate', 'text'],
+    ['cig_context_depth', 'contextDepth', 'number'], ['cig_style_prefix', 'stylePrefix', 'text'],
 ];
 
 let suppress = false;
@@ -408,6 +559,19 @@ function bindUi() {
         }
     });
 
+    document.getElementById('cig_preview_prompt').addEventListener('click', async () => {
+        try {
+            setStatus('正在写画面描述…');
+            const p = await resolvePrompt(null);
+            setStatus('提示词（不会生图）：\n' + p);
+            cigToast('提示词已生成，见扩展面板或控制台');
+            console.log('[custom-imagegen] 提示词预览：', p);
+        } catch (e) {
+            setStatus('写提示词失败：' + e.message);
+            cigToast('写提示词失败：' + e.message, 'error');
+        }
+    });
+
     for (const [id, key, isCheck] of [['cig_prompt_source', 'promptSource'], ['cig_auto_insert', 'autoInsert', true], ['cig_auto_gen', 'autoGenerate', true], ['cig_fallback', 'fallback', true]]) {
         const el = document.getElementById(id);
         if (!el) continue;
@@ -418,7 +582,7 @@ function bindUi() {
     document.getElementById('cig_gen_chat').addEventListener('click', () => runGeneration(null, { insert: true }));
 }
 
-/* ---------- 聊天区按钮 ---------- */
+/* ================= 聊天区按钮 ================= */
 
 function injectChatButton() {
     if (document.getElementById('cig_chat_btn')) return;
@@ -451,6 +615,8 @@ function injectChatButton() {
     }
 }
 
+/* ================= 命令 ================= */
+
 function registerSlashCommand() {
     const ctx = getContext();
     if (!ctx?.SlashCommandParser || !ctx?.SlashCommand) return;
@@ -466,12 +632,10 @@ function registerSlashCommand() {
 function registerAutoGenerate() {
     if (!eventSource || !event_types?.MESSAGE_RECEIVED) return;
     eventSource.on(event_types.MESSAGE_RECEIVED, async (mesId) => {
-        if (!S().autoGenerate || window.__cigBusy) return;
+        if (!S().autoGenerate || window.__cigGenerating) return;
         const msg = getContext().chat?.[mesId];
         if (!msg || msg.is_user || msg.is_system) return;
-        window.__cigBusy = true;
-        try { await runGeneration(stripTags(msg.mes), { insert: true }); }
-        finally { window.__cigBusy = false; }
+        await runGeneration(null, { insert: true });
     });
 }
 
@@ -486,7 +650,7 @@ jQuery(async () => {
     registerSlashCommand();
     registerAutoGenerate();
     injectChatButton();
-    console.log('[custom-imagegen] v0.5 loaded');
+    console.log('[custom-imagegen] v0.6 loaded');
 });
 
-window.CustomImageGen = { requestImages, runGeneration, insertIntoChat, fetchModels, S };
+window.CustomImageGen = { requestImages, runGeneration, insertIntoChat, fetchModels, resolvePrompt, S };

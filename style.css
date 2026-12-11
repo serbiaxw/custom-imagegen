@@ -7,7 +7,7 @@
 .cig-provider-bar .menu_button { min-width: 32px; justify-content: center; }
 .cig-row { display: flex; gap: 8px; }
 .cig-row > div { flex: 1; }
-.cig-buttons { display: flex; gap: 8px; margin-top: 10px; }
+.cig-buttons { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .cig-status { margin-top: 8px; font-size: 0.85em; white-space: pre-wrap; word-break: break-word; }
 .cig-preview img { max-width: 100%; border-radius: 6px; margin-top: 8px; }
 

@@ -418,6 +418,39 @@ function bindUi() {
     document.getElementById('cig_gen_chat').addEventListener('click', () => runGeneration(null, { insert: true }));
 }
 
+/* ---------- 聊天区按钮 ---------- */
+
+function injectChatButton() {
+    if (document.getElementById('cig_chat_btn')) return;
+
+    const btn = document.createElement('div');
+    btn.id = 'cig_chat_btn';
+    btn.className = 'mes_button interactable';
+    btn.title = '自定义生图';
+    btn.innerHTML = '<i class="fa-solid fa-image"></i>';
+    btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        runGeneration(null, { insert: true });
+    });
+
+    const place = () => {
+        const right = document.getElementById('rightSendForm');
+        if (!right) return false;
+        right.prepend(btn);
+        return true;
+    };
+
+    if (!place()) {
+        setTimeout(() => {
+            if (!place()) {
+                btn.classList.add('cig-floating');
+                document.body.appendChild(btn);
+            }
+        }, 1500);
+    }
+}
+
 function registerSlashCommand() {
     const ctx = getContext();
     if (!ctx?.SlashCommandParser || !ctx?.SlashCommand) return;
@@ -448,8 +481,12 @@ jQuery(async () => {
         const html = await fetch(new URL('./settings.html', import.meta.url)).then(r => r.text());
         document.getElementById('extensions_settings2')?.insertAdjacentHTML('beforeend', html);
     } catch (e) { console.error('[custom-imagegen] 面板加载失败', e); }
-    fillForm(); bindUi(); registerSlashCommand(); registerAutoGenerate();
-    console.log('[custom-imagegen] v0.4 loaded');
+    fillForm();
+    bindUi();
+    registerSlashCommand();
+    registerAutoGenerate();
+    injectChatButton();
+    console.log('[custom-imagegen] v0.5 loaded');
 });
 
 window.CustomImageGen = { requestImages, runGeneration, insertIntoChat, fetchModels, S };

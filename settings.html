@@ -37,7 +37,6 @@
         <div id="cig_fetch_models" class="menu_button" title="从该站拉取模型列表">⟳</div>
       </div>
       <datalist id="cig_model_list"></datalist>
-      <small>⟳ 会请求该站 /v1/models 并筛出图像模型；auto 模式会按模型名自动选接口</small>
 
       <div class="cig-row">
         <div><label>尺寸</label><input id="cig_size" class="text_pole" placeholder="1024x1024"></div>
@@ -56,17 +55,30 @@
       <textarea id="cig_extra_headers" class="text_pole" rows="2" placeholder='{"X-Token":"xxx"}'></textarea>
 
       <label>请求体模板（可选，覆盖默认字段）</label>
-      <textarea id="cig_body_template" class="text_pole" rows="4"
+      <textarea id="cig_body_template" class="text_pole" rows="3"
         placeholder='{"model": {{model}}, "prompt": {{prompt}}, "size": "1024x1024"}'></textarea>
-      <small>占位符 <code>{{prompt}}</code> <code>{{model}}</code> 不要加引号；用了模板就不会自动流式</small>
 
       <hr>
-      <label>斜杠命令取词来源</label>
+
+      <label>提示词来源</label>
       <select id="cig_prompt_source" class="text_pole">
-        <option value="last_user">最近一条用户消息</option>
-        <option value="last_ai">最近一条 AI 消息</option>
+        <option value="llm_scene">当前聊天场景（AI 自动写画面描述，推荐）</option>
+        <option value="last_ai">最近一条 AI 回复原文</option>
+        <option value="last_user">最近一条我的消息原文</option>
         <option value="textarea">输入框当前内容</option>
       </select>
+
+      <label>读取最近多少条聊天记录</label>
+      <input id="cig_context_depth" class="text_pole" type="number" min="2" max="50">
+
+      <label>画风前缀（会加在提示词最前面）</label>
+      <input id="cig_style_prefix" class="text_pole" placeholder="masterpiece, best quality, anime style">
+
+      <div class="cig-buttons">
+        <div id="cig_preview_prompt" class="menu_button">预览提示词（不生图）</div>
+      </div>
+
+      <hr>
 
       <label class="checkbox_label"><input id="cig_auto_insert" type="checkbox"> 生成后自动插入聊天</label>
       <label class="checkbox_label"><input id="cig_auto_gen" type="checkbox"> AI 新消息后自动生图（花钱）</label>
